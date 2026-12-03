@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Start the chat host by hand.
+#
+# You normally do not need this: the dashboard starts the host itself
+# (`chat.host: "auto"`). Run it directly when you want the conversations to keep
+# running while every dashboard is closed, or when you want to watch its log:
+#
+#   ./pi-dashboardd --dir ~/.pi/agent/dashboard
+#
+# Only one host serves a state directory; a second one exits immediately.
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+find_node() {
+	if [ -n "${PI_DASHBOARD_NODE:-}" ] && [ -x "$PI_DASHBOARD_NODE" ]; then
+		printf '%s\n' "$PI_DASHBOARD_NODE"
+		return 0
+	fi
+	if command -v node >/dev/null 2>&1; then
+		command -v node
+		return 0
+	fi
+	local candidate
+	for candidate in \
+		"$HOME/.local/share/pi-node/current/bin/node" \
+		$(ls -d "$HOME"/.local/share/pi-node/node-*/bin/node 2>/dev/null | sort -rV) \
+		"$HOME/.nvm/versions/node"/*/bin/node \
+		"$HOME/.volta/bin/node" \
+		/usr/local/bin/node \
+		/usr/bin/node \
+		/opt/homebrew/bin/node; do
+		if [ -x "$candidate" ]; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+if ! node_bin="$(find_node)"; then
+	echo "pi-dashboardd: cannot find node (need >= 22.18); set PI_DASHBOARD_NODE=/path/to/node" >&2
+	exit 127
+fi
+
+exec "$node_bin" "$here/bin/pi-dashboardd.mjs" "$@"

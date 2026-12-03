@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Convenience launcher so the dashboard is one word to start:
+#
+#   ./pi-dashboard
+#   ./pi-dashboard --once --plain
+#
+# There is no build step: Node >= 22.18 strips the TypeScript types on the fly,
+# so this only has to find a node that is new enough -- and the real launcher
+# next to itself.
+#
+# node is looked up rather than assumed, because pi ships its own runtime
+# (~/.local/lib/pi-node/bin/node) that is on pi's PATH but usually not on a
+# plain login shell's PATH -- which is exactly the "exec: node: not found" this
+# script used to hit. A node that is present but too old is not good enough:
+# running the .ts sources with it fails with ERR_UNKNOWN_FILE_EXTENSION, so
+# versions are checked before a binary is used.
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+# Type stripping is on by default from 22.18 and 23.6. 24+ is always fine.
+node_is_new_enough() {
+	local bin="$1" v major minor
+	[ -x "$bin" ] || return 1
+	v="$("$bin" -v 2>/dev/null)" || return 1
+	case "$v" in
+	v[0-9]*) v="${v#v}" ;;
+	*) return 1 ;;
+	esac
+	major="${v%%.*}"
+	minor="${v#*.}"
+	minor="${minor%%.*}"
+	case "$major" in "" | *[!0-9]*) return 1 ;; esac
+	case "$minor" in "" | *[!0-9]*) return 1 ;; esac
+	[ "$major" -ge 24 ] && return 0
+	[ "$major" -eq 23 ] && [ "$minor" -ge 6 ] && return 0
+	[ "$major" -eq 22 ] && [ "$minor" -ge 18 ] && return 0
+	return 1
+}
+
+find_node() {
+	local explicit="${PI_DASHBOARD_NODE:-}" candidate seen_old="" seen_old_version="" version
+
+	# An explicit choice is authoritative: if it is wrong, say so rather than
+	# silently using a different runtime than the caller asked for.
+	if [ -n "$explicit" ]; then
+		if node_is_new_enough "$explicit"; then
+			printf '%s\n' "$explicit"
+			return 0
+		fi
+		version="$("$explicit" -v 2>/dev/null || printf 'unknown')"
+		printf 'pi-dashboard: PI_DASHBOARD_NODE=%s is node %s, but >= 22.18 is required.\n' "$explicit" "$version" >&2
+		return 1
+	fi
+
+	if candidate="$(command -v node 2>/dev/null)" && [ -n "$candidate" ]; then
+		if node_is_new_enough "$candidate"; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+		seen_old="$candidate"
+	fi
+
+	# pi's managed runtime, newest version first, then the usual installs.
+	while IFS= read -r candidate; do
+		[ -n "$candidate" ] || continue
+		[ -x "$candidate" ] || continue
+		if node_is_new_enough "$candidate"; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+		if [ -z "$seen_old" ]; then
+			seen_old="$candidate"
+		fi
+	done <<EOF
+$HOME/.local/lib/pi-node/bin/node
+$HOME/.local/lib/pi-node/current/bin/node
+$HOME/.local/share/pi-node/current/bin/node
+$(ls -d "$HOME"/.local/lib/pi-node/node-*/bin/node 2>/dev/null | sort -rV)
+$(ls -d "$HOME"/.local/share/pi-node/node-*/bin/node 2>/dev/null | sort -rV)
+$(ls -d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -rV)
+$HOME/.volta/bin/node
+/usr/local/bin/node
+/usr/bin/node
+/opt/homebrew/bin/node
+EOF
+
+	if [ -n "$seen_old" ]; then
+		seen_old_version="$("$seen_old" -v 2>/dev/null || printf 'unknown')"
+		printf 'pi-dashboard: found node %s at %s, but >= 22.18 is required.\n' "$seen_old_version" "$seen_old" >&2
+	fi
+	return 1
+}
+
+if ! node_bin="$(find_node)"; then
+	cat >&2 <<'EOF'
+pi-dashboard: cannot find node (need >= 22.18).
+
+Install Node 22.18+, or point this script at one you have:
+
+    PI_DASHBOARD_NODE=/path/to/node ./pi-dashboard
+
+If `pi` itself works on this machine, its runtime is usually here:
+
+    ~/.local/lib/pi-node/bin/node
+EOF
+	exit 127
+fi
+
+exec "$node_bin" "$here/bin/pi-dashboard-tui.mjs" "$@"

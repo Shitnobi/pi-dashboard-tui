@@ -1,0 +1,34 @@
+{
+	"name": "pi-dashboard-tui",
+	"version": "0.5.4",
+	"description": "Real-time terminal dashboard for pi agent sessions: one tile per session with provider, model and current activity",
+	"type": "module",
+	"license": "MIT",
+	"bin": {
+		"pi-dashboard-tui": "bin/pi-dashboard-tui.mjs"
+	},
+	"main": "src/index.ts",
+	"engines": {
+		"node": ">=22.18"
+	},
+	"files": [
+		"pi-dashboard",
+		"bin",
+		"src",
+		"docs",
+		"README.md",
+		"PROTOCOL.md",
+		"LICENSE"
+	],
+	"scripts": {
+		"start": "./pi-dashboard",
+		"dashboard": "./pi-dashboard",
+		"typecheck": "tsc --noEmit",
+		"test": "node --test test/*.test.ts",
+		"snapshot": "./pi-dashboard --once --plain"
+	},
+	"devDependencies": {
+		"@types/node": "^22",
+		"typescript": "^5"
+	}
+}
