@@ -213,9 +213,15 @@ file is an error, never a silent fallback to an empty conversation.
   sends RPC `get_commands`; if a child's pi did not load the bundled extension,
   `/reload` is refused with a note rather than sent to the model.
 - **Prompts**: forwarded as `{"id","type":"prompt","message"}` after the slash
-  check. If the session is streaming, the command is sent with
-  `streamingBehavior: "followUp"`, matching what a human typing a second message
-  in a pi TUI expects.
+  check. When pi is working — its event-derived streaming flag, a `busy`
+  status, or the `isStreaming` answer to `get_state` (a host can attach to a
+  chat mid-run) — the command carries `streamingBehavior`: `"steer"` for the
+  Enter key, which joins the run in flight, and `"followUp"` for Alt+Enter,
+  which waits for it to finish. These are pi's own TUI meanings; omitting the
+  field during streaming makes pi reject the prompt. The `busy` status is part
+  of the test because pi starts working as soon as the prompt lands, before
+  the first `message_start`, and a prompt typed in that window must still be
+  categorised.
 - **Death**: child exit → `closed` + note; `SIGTERM` → close all children and
   mark their chats `closed`. A chat whose `hostPid` is dead but whose status is
   not `closed` is shown as **orphaned**, not as idle. The one repair the daemon
@@ -484,7 +490,7 @@ directory, so the contract is tested without pi. 175 chat tests, in six files:
   orphaned, stale directories).
 - `test/chat-host.test.ts` (28) — a fake RPC child emits a scripted event
   stream; assert records, statuses, `live` clean-up, extension `setStatus`
-  storage/clearing, tool folding, `followUp` for a second prompt, half-written
+  storage/clearing, tool folding, steer/followUp for a second prompt, half-written
   and unparsable lines, the `host.json` lock, idle exit, and that a failed spawn
   stays `error` instead of being reaped.
 - `test/chat-board.test.ts` (52) — a keystroke becomes a command file, the first

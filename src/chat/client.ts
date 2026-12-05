@@ -15,6 +15,7 @@ import {
 	type ChatMeta,
 	type ChatRecord,
 	type ClientPresence,
+	type PromptBehavior,
 	clientPath,
 	clientsDir,
 	ensureChatDir,
@@ -192,10 +193,16 @@ export function reopenChat(dir: string, id: string, opts: ReopenChatOptions = {}
 	return next;
 }
 
-export function sendPrompt(dir: string, id: string, text: string, by: string): void {
+export function sendPrompt(
+	dir: string,
+	id: string,
+	text: string,
+	by: string,
+	behavior?: PromptBehavior,
+): void {
 	const trimmed = text.replace(/\s+$/, "");
 	if (!trimmed) return;
-	writeCommand(dir, id, { v: CHAT_FORMAT_VERSION, cmd: "prompt", chatId: id, text: trimmed, by });
+	writeCommand(dir, id, { v: CHAT_FORMAT_VERSION, cmd: "prompt", chatId: id, text: trimmed, by, behavior });
 }
 
 export function abortChat(dir: string, id: string, by: string): void {

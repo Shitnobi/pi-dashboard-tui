@@ -68,6 +68,12 @@ describe("decodeKeys", () => {
 		assert.equal(key?.ch, "x");
 	});
 
+	it("decodes alt+enter as its own key", () => {
+		const [key] = decodeKeys("\u001b\r").keys;
+		assert.equal(key?.name, "enter");
+		assert.equal(key?.alt, true);
+	});
+
 	it("ignores unknown CSI sequences without hanging", () => {
 		assert.deepEqual(names("\u001b[99~"), ["unknown"]);
 	});

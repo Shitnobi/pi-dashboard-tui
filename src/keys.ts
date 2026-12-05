@@ -130,6 +130,13 @@ export function decodeKeys(input: string): DecodeResult {
 					i += 1;
 					continue;
 				}
+				// Alt+Enter (ESC CR) is a key of its own: the chat page queues the
+				// draft as a follow-up with it, so keep it out of the char path.
+				if (next === "\r" || next === "\n") {
+					keys.push({ name: "enter", alt: true });
+					i += 2;
+					continue;
+				}
 				keys.push({ name: "char", ch: next, alt: true });
 				i += 2;
 				continue;

@@ -638,6 +638,10 @@ export const chatPage: Page = {
 	help: [
 		{ keys: "← → / [ ]", description: "previous / next chat tab" },
 		{ keys: "enter, i", description: "type into the selected chat" },
+		{
+			keys: "alt+enter",
+			description: "in the input line: queue the draft as a follow-up instead of steering the running turn",
+		},
 		{ keys: "n", description: "start a new chat: choose a model, then type (the first message names it)" },
 		{ keys: "R", description: "resume an earlier pi session from pi's own session directory" },
 		{ keys: "m", description: "switch the selected chat's live session to another model" },
@@ -939,7 +943,9 @@ export const chatPage: Page = {
 			return true;
 		}
 		if (key.name === "enter") {
-			board.send();
+			// Enter steers a running turn and starts one when idle; Alt+Enter is
+			// the queued follow-up, mirroring pi's own TUI key meanings.
+			board.send(key.alt ? "followUp" : undefined);
 			return true;
 		}
 		if (key.name === "esc") {

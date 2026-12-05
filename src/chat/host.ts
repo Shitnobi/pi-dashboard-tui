@@ -17,6 +17,7 @@ import {
 	type ChatCommand,
 	type ChatMeta,
 	type ChatRecord,
+	type PromptBehavior,
 	CHAT_FORMAT_VERSION,
 	appendRecord,
 	ensureChatDir,
@@ -73,6 +74,14 @@ interface Session {
 	rpcSeq: number;
 	/** Timing and sampled rates for the prompt currently being answered. */
 	inference?: InferenceRun;
+	/**
+	 * Snapshot of the most recently completed run, kept AFTER `inference` is
+	 * consumed. The live `inference` is cleared on the first `agent_end`, so
+	 * without this the session's definitive end (close) could never report the
+	 * run's stats — only a mid-run `agent_end` could. This makes the final
+	 * stats line possible at close.
+	 */
+	lastRun?: InferenceRun;
 	/**
 	 * Slash commands the child's extensions registered, from RPC `get_commands`.
 	 * `undefined` until pi answers, so a command typed during startup is passed
@@ -153,6 +162,25 @@ function formatInferenceDuration(ms: number): string {
 /** A bare rate for the summary line: "1.2k", "300". */
 function rateValue(tps: number): string {
 	return formatTokenSpeed(tps)?.replace(/ tok\/s$/, "") ?? String(Math.round(tps));
+}
+
+/**
+ * The "⏱ inference … · tok/s …" summary line for a completed run.
+ *
+ * Shared by the mid-run report (`agent_end`) and the final line emitted when
+ * the session closes, so both stay byte-identical.
+ */
+function inferenceSummary(run: InferenceRun, now: number): string {
+	const elapsed = formatInferenceDuration(now - run.startedAt);
+	const bits = [`⏱ inference ${elapsed}`];
+	if (run.samples > 0) {
+		bits.push(
+			`tok/s slowest ${rateValue(run.slowest)} · highest ${rateValue(run.highest)} · avg ${rateValue(run.sum / run.samples)}`,
+		);
+	} else {
+		bits.push("tok/s not reported");
+	}
+	return bits.join(" · ");
 }
 
 interface ResolvedOptions {
@@ -330,7 +358,7 @@ export class ChatHost {
 				this.openChat(command);
 				return;
 			case "prompt":
-				this.prompt(command.chatId, command.text, command.by);
+				this.prompt(command.chatId, command.text, command.by, command.behavior);
 				return;
 			case "abort":
 				this.abort(command.chatId, command.by);
@@ -479,14 +507,32 @@ export class ChatHost {
 		this.sessions.delete(session.id);
 		const how = signal ? `signal ${signal}` : `code ${code ?? "?"}`;
 		this.note(session, code === 0 ? "info" : "error", `pi exited (${how})`);
+		// The definitive end of the session: print the final stats line from the
+		// retained run snapshot, as the last record, so inference time + tok/s are
+		// always visible at close (not only at the mid-run agent_end).
+		this.emitFinalStats(session);
 		this.setStatus(session, session.id, "closed", undefined);
 		session.meta.endedAt = new Date().toISOString();
 		this.flushMeta(session, true);
 	}
 
+	/**
+	 * Print the final inference-stats line when the session closes.
+	 *
+	 * `agent_end` already reports the run when it completes, but the session can
+	 * end (pi exits) long after that, with the stats line buried under later
+	 * records. This re-reports from the retained `lastRun` snapshot at close so
+	 * the numbers are the last thing in the transcript. No-op when no run ever
+	 * completed.
+	 */
+	private emitFinalStats(session: Session): void {
+		if (!session.lastRun) return;
+		this.note(session, "info", inferenceSummary(session.lastRun, Date.now()));
+	}
+
 	// --- commands -----------------------------------------------------------
 
-	private prompt(id: string, text: string, by: string): void {
+	private prompt(id: string, text: string, by: string, behavior?: PromptBehavior): void {
 		const session = this.sessions.get(id);
 		if (!session) {
 			this.noteToFile(id, "warn", "prompt ignored: this chat has no live session (open it again)");
@@ -508,9 +554,14 @@ export class ChatHost {
 			type: "prompt",
 			message: text,
 		};
-		// A second message typed while the model is working is a follow-up, which
-		// is what the same keystroke means in the pi TUI.
-		if (session.streaming) command.streamingBehavior = "followUp";
+		// A prompt sent while pi is working has to say how it joins the run:
+		// `steer` for the same keystroke pi's TUI uses (Enter while streaming),
+		// `followUp` for the queued Alt+Enter variant. pi rejects a prompt during
+		// streaming that omits this, so the decision must not depend only on the
+		// message events we happen to have seen: a chat that is busy but has not
+		// emitted its first message yet is already streaming inside pi.
+		const processing = session.streaming || session.meta.status === "busy";
+		if (processing) command.streamingBehavior = behavior ?? "steer";
 		this.send(session, command);
 		this.setStatus(session, id, "busy", undefined);
 		this.flushMeta(session, true);
@@ -688,17 +739,11 @@ export class ChatHost {
 				// rates sampled from the tokens-per-second extension during it.
 				const run = session.inference;
 				if (run) {
-					const elapsed = formatInferenceDuration(Date.now() - run.startedAt);
-					const bits = [`⏱ inference ${elapsed}`];
-					if (run.samples > 0) {
-						bits.push(
-							`tok/s slowest ${rateValue(run.slowest)} · highest ${rateValue(run.highest)} · avg ${rateValue(run.sum / run.samples)}`,
-						);
-					} else {
-						bits.push("tok/s not reported");
-					}
+					// Retain a snapshot so the session's close can still print a final
+					// line even though the live `inference` is about to be consumed.
+					session.lastRun = run;
 					session.inference = undefined;
-					this.note(session, "info", bits.join(" · "));
+					this.note(session, "info", inferenceSummary(run, Date.now()));
 				}
 				session.streaming = false;
 				session.meta.turns += 1;
@@ -917,6 +962,11 @@ export class ChatHost {
 					if (typeof data.model?.id === "string") session.meta.model = data.model.id;
 					if (typeof data.model?.provider === "string") session.meta.provider = data.model.provider;
 					if (typeof data.thinkingLevel === "string") session.meta.thinking = data.thinkingLevel;
+					// pi is authoritative about whether a run is in flight. Adopting it
+					// covers a host that attached to a chat mid-run, where no
+					// message_start was seen and a second prompt would otherwise be sent
+					// without a streamingBehavior and be rejected.
+					if (typeof data.isStreaming === "boolean") session.streaming = data.isStreaming;
 					if (typeof data.sessionName === "string" && data.sessionName.trim()) session.meta.name = data.sessionName.trim();
 					// `/new` and `/clone` rebind pi to another session file; keep the
 					// chat's resume pointer truthful so a later open resumes the right one.

@@ -102,6 +102,13 @@ export interface ChatRecord {
 	changed?: string;
 }
 
+/**
+ * How a prompt sent while pi is already working should be delivered.
+ * `steer` joins the run in flight (pi's Enter while streaming); `followUp`
+ * waits for it to finish (pi's Alt+Enter).
+ */
+export type PromptBehavior = "steer" | "followUp";
+
 export type ChatCommand =
 	| {
 			v: number;
@@ -116,7 +123,7 @@ export type ChatCommand =
 			resumeFile?: string;
 			resumedFrom?: string;
 	  }
-	| { v: number; cmd: "prompt"; chatId: string; text: string; by: string }
+	| { v: number; cmd: "prompt"; chatId: string; text: string; by: string; behavior?: PromptBehavior }
 	| { v: number; cmd: "abort"; chatId: string; by: string }
 	| { v: number; cmd: "model"; chatId: string; provider: string; model: string; by: string }
 	| { v: number; cmd: "close"; chatId: string; by: string }

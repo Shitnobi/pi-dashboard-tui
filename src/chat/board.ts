@@ -14,6 +14,7 @@ import {
 	type ChatMeta,
 	type ChatRecord,
 	type ClientPresence,
+	type PromptBehavior,
 	LABEL_MAX,
 	readChatLabels,
 	readHiddenChats,
@@ -1301,8 +1302,11 @@ export class ChatBoard {
 	/**
 	 * Send the draft. With no chat selected (or after `n`) this creates one; the
 	 * tab is addressable immediately because the client writes its meta.
+	 *
+	 * `behavior` only matters when the target pi is already working: `steer`
+	 * (the default there) joins the running turn, `followUp` queues it for after.
 	 */
-	send(): void {
+	send(behavior?: PromptBehavior): void {
 		if (this.labeling) return;
 		const text = this.draft.trim();
 		if (this.disabled) {
@@ -1328,7 +1332,7 @@ export class ChatBoard {
 		}
 		const target = this.composing ? undefined : current;
 		if (target && target.meta.status !== "closed") {
-			sendPrompt(this.dir, target.meta.id, text, this.instanceId);
+			sendPrompt(this.dir, target.meta.id, text, this.instanceId, behavior);
 			this.note(`sent to “${this.labelFor(target)}”`);
 		} else {
 			const [provider, model] = this.modelChosen

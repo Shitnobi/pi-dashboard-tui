@@ -309,7 +309,8 @@ Practical notes:
   arrives, the transcript gets a trailing line such as
   `⏱ inference 12.4s · tok/s slowest 210 · highest 288 · avg 247`, timed from prompt submission to
   the final response and sampled from the token-speed plugin's live/final readings. Follow-ups sent
-  while pi is still working count toward the same run.
+  while pi is still working count toward the same run. A message typed mid-run is sent as a **steer**
+  (Enter, joining the turn in flight, as in pi's TUI); Alt+Enter queues it as a **follow-up** instead.
 * **A live host is never killed by the dashboard.** The daemon records its build version in
   `host.json`. If a running daemon predates the dashboard, the dashboard reuses it and says so; it
   does **not** send `SIGTERM`, because that would close every open conversation. The daemon is

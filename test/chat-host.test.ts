@@ -282,6 +282,48 @@ describe("ChatHost: streaming", () => {
 		host.stop("test");
 	});
 
+	it("repeats the final stats line when the session closes", async () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir, prompt: "explain the failure" });
+		host.poll();
+		const child = children[0]!;
+		child.event({
+			type: "extension_ui_request",
+			id: "speed-0",
+			method: "setStatus",
+			statusKey: "tokens-per-second",
+			statusText: "⚡ 200 tok/s · 38 tok in 0.2s",
+		});
+		child.event({ type: "agent_start" });
+		child.event({ type: "message_start", message: { role: "assistant" } });
+		child.event({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "the answer" } });
+		child.event({ type: "message_update", assistantMessageEvent: { type: "text_end", content: "the answer" } });
+		child.event({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+		child.event({ type: "agent_end" });
+
+		// The run completed: exactly one summary note was printed mid-run.
+		let transcript = records(dir, meta.id);
+		let stats = transcript.filter((r) => r.k === "note" && /inference/.test(r.text ?? ""));
+		assert.equal(stats.length, 1, "one summary after the run");
+
+		// Now the pi process exits — the definitive end of the session.
+		child.emit("exit", 0, null);
+		await tick();
+
+		transcript = records(dir, meta.id);
+		const exited = transcript.findIndex((r) => r.k === "note" && /pi exited/.test(r.text ?? ""));
+		stats = transcript.filter((r) => r.k === "note" && /inference/.test(r.text ?? ""));
+		assert.ok(exited >= 0, "the exit is noted");
+		assert.equal(stats.length, 2, "the stats line is repeated at close");
+		assert.ok(
+			transcript.indexOf(stats[1]!) > exited,
+			"the final stats line comes after the exit note (it is the last record)",
+		);
+		assert.match(stats[1]!.text ?? "", /⏱ inference/);
+		host.stop("test");
+	});
+
 	it("does not write the same assistant message twice", () => {
 		const dir = tempDir();
 		const { host, children } = makeHost(dir);
@@ -402,7 +444,7 @@ describe("ChatHost: streaming", () => {
 		host.stop("test");
 	});
 
-	it("passes a second prompt as a follow-up while the model is working", () => {
+	it("steers a second prompt into the running turn by default", () => {
 		const dir = tempDir();
 		const { host, children } = makeHost(dir);
 		const meta = openChat(dir, { cwd: dir });
@@ -414,9 +456,59 @@ describe("ChatHost: streaming", () => {
 		host.poll();
 		const prompts = child.commands.filter((c) => c.type === "prompt");
 		assert.equal(prompts.length, 1);
-		assert.equal(prompts[0]!.streamingBehavior, "followUp");
+		assert.equal(prompts[0]!.streamingBehavior, "steer");
 		assert.equal(prompts[0]!.message, "and also check the launcher");
 		assert.equal(readMeta(dir, meta.id)!.prompts, 1);
+		host.stop("test");
+	});
+
+	it("queues an explicit follow-up instead of steering", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		host.poll();
+		const child = children[0]!;
+		child.event({ type: "agent_start" });
+		child.event({ type: "message_start", message: { role: "assistant" } });
+		sendPrompt(dir, meta.id, "after that, summarise", "screen", "followUp");
+		host.poll();
+		const prompts = child.commands.filter((c) => c.type === "prompt");
+		assert.equal(prompts.length, 1);
+		assert.equal(prompts[0]!.streamingBehavior, "followUp");
+		host.stop("test");
+	});
+
+	it("categorises a prompt sent before the first message event as steering", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		host.poll();
+		const child = children[0]!;
+		// pi is already working, but no message_start has arrived yet: the host's
+		// event-derived streaming flag is still false. The busy status has to win,
+		// because pi rejects a during-streaming prompt with no behavior.
+		child.event({ type: "agent_start" });
+		sendPrompt(dir, meta.id, "typed before the first token", "screen");
+		host.poll();
+		const prompts = child.commands.filter((c) => c.type === "prompt");
+		assert.equal(prompts.length, 1);
+		assert.equal(prompts[0]!.streamingBehavior, "steer");
+		host.stop("test");
+	});
+
+	it("adopts pi's isStreaming when a chat is attached mid-run", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		host.poll();
+		const child = children[0]!;
+		// No message events at all: pi's own answer says a run is in flight.
+		child.event({ type: "response", command: "get_state", success: true, data: { isStreaming: true } });
+		sendPrompt(dir, meta.id, "join the run", "screen");
+		host.poll();
+		const prompts = child.commands.filter((c) => c.type === "prompt");
+		assert.equal(prompts.length, 1);
+		assert.equal(prompts[0]!.streamingBehavior, "steer");
 		host.stop("test");
 	});
 

@@ -1,6 +1,6 @@
 {
 	"name": "pi-dashboard-tui",
-	"version": "0.5.4",
+	"version": "0.5.5",
 	"description": "Real-time terminal dashboard for pi agent sessions: one tile per session with provider, model and current activity",
 	"type": "module",
 	"license": "MIT",
