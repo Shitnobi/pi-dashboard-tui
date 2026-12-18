@@ -7,7 +7,7 @@
  */
 import fs from "node:fs";
 import os from "node:os";
-import { type Attachment, attachClient, abortChat, closeChat, ensureHost, openChat, reopenChat, sendPrompt, setChatModel } from "./client.ts";
+import { type Attachment, attachClient, abortChat, closeChat, ensureHost, openChat, reopenChat, restartHost, sendPrompt, setChatModel, setChatThinking } from "./client.ts";
 import { ChatReader, type ChatView } from "./read.ts";
 import {
 	CHAT_FORMAT_VERSION,
@@ -29,6 +29,14 @@ import {
 import { readAgentSnapshots, type AgentSnapshot } from "../protocol.ts";
 import { type ModelCatalog, type ModelChoice, fallbackChoices, listModels } from "./models.ts";
 import { externalAgentSnapshots } from "./agents.ts";
+import {
+	isQwen4Model,
+	qwen4ThinkingFromStatus,
+	QWEN4_THINKING_CHOICES,
+	QWEN4_THINK_STATUS_KEY,
+	type Qwen4ThinkingChoice,
+	type Qwen4ThinkingSetting,
+} from "./thinking.ts";
 import {
 	type ExternalSession,
 	ExternalSessionWatcher,
@@ -84,6 +92,18 @@ export interface ModelPicker {
 	error?: string;
 }
 
+/** The Qwen4 level chooser opened by `T` for one dashboard chat. */
+export interface ThinkingPicker {
+	chatId: string;
+	choices: Qwen4ThinkingChoice[];
+	cursor: number;
+}
+
+/** The plugin inspector opened by `p`: browse open chats and their extensions. */
+export interface PluginsPicker {
+	cursor: number;
+}
+
 export interface ChatBoardOptions {
 	dir: string;
 	/** Working directory new chats start in. */
@@ -100,6 +120,8 @@ export interface ChatBoardOptions {
 	version?: string;
 	/** Spawn the host when it is not running. */
 	autoHost?: boolean;
+	/** Restart a live host on start (--restart-host), rather than reusing it. */
+	restartHost?: boolean;
 	/**
 	 * Discover pi sessions running outside the chat host (their own terminal).
 	 * On by default for an interactive dashboard; off for `--once` and tests,
@@ -152,6 +174,10 @@ export class ChatBoard {
 	hostProblem: string | undefined;
 	/** Open model chooser for a new chat, if any. */
 	picker: ModelPicker | undefined;
+	/** Open Qwen4 thinking-level chooser, if any. */
+	thinkingPicker: ThinkingPicker | undefined;
+	/** Open plugin inspector, if any. */
+	pluginsPicker: PluginsPicker | undefined;
 	/** Old pi sessions offered by the resume picker, if any. */
 	resume: ResumePicker | undefined;
 	/** A pending takeover of a terminal session. */
@@ -168,6 +194,7 @@ export class ChatBoard {
 	private hidden: Record<string, string> = {};
 	private readonly manage: boolean;
 	private readonly autoHost: boolean;
+	private readonly restartHostOnStart: boolean;
 	private readonly role: string | undefined;
 	private readonly version: string;
 	private readonly externalEnabled: boolean;
@@ -195,6 +222,8 @@ export class ChatBoard {
 	private attachment: Attachment | undefined;
 	private touchedAt = 0;
 	private hostCheckAt = 0;
+	/** In-flight host restart, so polls do not race to spawn a second daemon. */
+	private hostRestart: Promise<void> | undefined;
 
 	constructor(options: ChatBoardOptions) {
 		this.dir = options.dir;
@@ -204,6 +233,7 @@ export class ChatBoard {
 		this.disabled = options.disabled ?? false;
 		this.manage = options.manage ?? false;
 		this.autoHost = options.autoHost ?? true;
+		this.restartHostOnStart = options.restartHost ?? false;
 		this.role = options.role;
 		this.version = options.version ?? "?";
 		this.instanceId = options.instanceId ?? `dashboard-${process.pid}`;
@@ -386,7 +416,9 @@ export class ChatBoard {
 		});
 		this.refresh();
 		void this.loadModels();
-		if (this.autoHost) {
+		if (this.restartHostOnStart) {
+			void this.restartChatHost();
+		} else if (this.autoHost) {
 			void this.ensureHost();
 		}
 	}
@@ -407,6 +439,7 @@ export class ChatBoard {
 	refresh(now = Date.now()): void {
 		const previous = this.selected();
 		const previousCount = previous?.tail.records.length ?? 0;
+		const previousOffset = previous?.tail.offset ?? 0;
 		this.labels = readChatLabels(this.dir);
 		this.hidden = readHiddenChats(this.dir);
 		const allChats = this.reader.views(this.dir);
@@ -451,6 +484,10 @@ export class ChatBoard {
 		// Host chats first, then sessions running in other terminals. Stable order
 		// keeps a tab from jumping under the cursor when a message arrives.
 		this.views = [...this.chatViews, ...this.externalViews];
+		if (this.pluginsPicker) {
+			if (this.views.length === 0) this.pluginsPicker = undefined;
+			else if (this.pluginsPicker.cursor >= this.views.length) this.pluginsPicker.cursor = this.views.length - 1;
+		}
 		this.clients = readClients(this.dir);
 		this.host = hostIsLive(this.dir);
 		this.syncSelection();
@@ -458,7 +495,12 @@ export class ChatBoard {
 		// A new line arrived in the chat the user is reading: follow the newest
 		// line, even if they had scrolled up into the history.
 		const current = this.selected();
-		if (previous && current && current.meta.id === previous.meta.id && current.tail.records.length > previousCount) {
+		if (
+			previous &&
+			current &&
+			current.meta.id === previous.meta.id &&
+			(current.tail.records.length > previousCount || current.tail.offset > previousOffset)
+		) {
 			this.follow = true;
 		}
 	}
@@ -548,6 +590,8 @@ export class ChatBoard {
 		this.composing = id === undefined;
 		this.follow = true;
 		this.picker = undefined;
+		this.thinkingPicker = undefined;
+		this.pluginsPicker = undefined;
 		this.resume = undefined;
 		this.pendingModel = undefined;
 		this.modelChosen = false;
@@ -606,6 +650,8 @@ export class ChatBoard {
 		this.follow = true;
 		this.labeling = undefined;
 		this.resume = undefined;
+		this.thinkingPicker = undefined;
+		this.pluginsPicker = undefined;
 		this.pendingModel = undefined;
 		this.modelChosen = false;
 		if (!this.modelsLoaded && this.manage) void this.loadModels();
@@ -669,6 +715,8 @@ export class ChatBoard {
 		this.labeling = undefined;
 		this.resume = undefined;
 		this.takeover = undefined;
+		this.thinkingPicker = undefined;
+		this.pluginsPicker = undefined;
 		this.pendingModel = undefined;
 		this.modelChosen = false;
 		if (!this.modelsLoaded && this.manage) void this.loadModels();
@@ -730,6 +778,121 @@ export class ChatBoard {
 		this.note(wasSwitch ? "model switch cancelled" : "new chat cancelled");
 	}
 
+	/** The Qwen4 level currently reported by the extension for this chat. */
+	thinkingFor(view: ChatView): Qwen4ThinkingSetting {
+		return qwen4ThinkingFromStatus(view.meta.extensionStatuses?.[QWEN4_THINK_STATUS_KEY]);
+	}
+
+	/** Open the per-chat Qwen4 thinking chooser (`T`). */
+	beginThinkingLevel(): void {
+		if (this.disabled) {
+			this.note("chat is off — turn on chatEnabled in settings", "warn");
+			return;
+		}
+		if (this.readOnly) {
+			this.note("read-only: thinking levels cannot be changed from this instance", "warn");
+			return;
+		}
+		const view = this.selected();
+		if (!view) {
+			this.note("no chat selected", "warn");
+			return;
+		}
+		if (view.external) {
+			this.note("this pi session lives in another terminal — press t to take it over first", "warn");
+			return;
+		}
+		if (view.meta.status === "closed" || view.orphaned) {
+			this.note("this chat has no live session to configure", "warn");
+			return;
+		}
+		if (!isQwen4Model(view.meta.model)) {
+			this.note("Qwen4 thinking levels are only available for Qwen4 chats", "warn");
+			return;
+		}
+		const current = this.thinkingFor(view);
+		const choices = [...QWEN4_THINKING_CHOICES];
+		const cursor = Math.max(0, choices.findIndex((choice) => choice.value === current));
+		this.picker = undefined;
+		this.resume = undefined;
+		this.takeover = undefined;
+		this.labeling = undefined;
+		this.pendingModel = undefined;
+		this.modelChosen = false;
+		this.pluginsPicker = undefined;
+		this.thinkingPicker = { chatId: view.meta.id, choices, cursor };
+		this.composing = false;
+		this.input = false;
+		this.follow = true;
+	}
+
+	pickThinkingLevel(delta: number): void {
+		const picker = this.thinkingPicker;
+		if (!picker || picker.choices.length === 0) return;
+		const size = picker.choices.length;
+		picker.cursor = (picker.cursor + delta + size) % size;
+	}
+
+	/** Send the picked level to the selected chat's extension command. */
+	confirmThinkingLevel(): void {
+		const picker = this.thinkingPicker;
+		if (!picker) return;
+		const choice = picker.choices[picker.cursor];
+		this.thinkingPicker = undefined;
+		if (!choice) return;
+		setChatThinking(this.dir, picker.chatId, choice.value, this.instanceId);
+		this.note(`qwen4 thinking → ${choice.label}`);
+		this.follow = true;
+		this.refresh();
+	}
+
+	cancelThinkingLevel(): void {
+		if (!this.thinkingPicker) return;
+		this.thinkingPicker = undefined;
+		this.note("qwen4 thinking change cancelled");
+	}
+
+	/** Open the plugin inspector (`p`): each open chat and its loaded plugins. */
+	beginPlugins(): void {
+		if (this.views.length === 0) {
+			this.note("no open chats to inspect", "warn");
+			return;
+		}
+		const index = Math.max(0, this.views.findIndex((view) => view.meta.id === this.selection));
+		this.picker = undefined;
+		this.thinkingPicker = undefined;
+		this.resume = undefined;
+		this.takeover = undefined;
+		this.labeling = undefined;
+		this.pendingModel = undefined;
+		this.modelChosen = false;
+		this.pluginsPicker = { cursor: index };
+		this.composing = false;
+		this.input = false;
+		this.follow = true;
+	}
+
+	pickPlugins(delta: number): void {
+		const picker = this.pluginsPicker;
+		if (!picker || this.views.length === 0) return;
+		picker.cursor = (picker.cursor + delta + this.views.length) % this.views.length;
+	}
+
+	confirmPlugins(): void {
+		const picker = this.pluginsPicker;
+		if (!picker) return;
+		const view = this.views[picker.cursor];
+		this.pluginsPicker = undefined;
+		if (!view) return;
+		this.select(view.meta.id);
+		this.note(`selected “${this.labelFor(view)}”`);
+	}
+
+	cancelPlugins(): void {
+		if (!this.pluginsPicker) return;
+		this.pluginsPicker = undefined;
+	}
+
 	/**
 	 * Open the old-session picker (`R`). The list comes from pi's session
 	 * directory, newest first; files whose pi is still writing are excluded so
@@ -745,6 +908,8 @@ export class ChatBoard {
 			return;
 		}
 		this.picker = undefined;
+		this.thinkingPicker = undefined;
+		this.pluginsPicker = undefined;
 		this.takeover = undefined;
 		this.labeling = undefined;
 		this.input = false;
@@ -1072,6 +1237,8 @@ export class ChatBoard {
 			return;
 		}
 		this.picker = undefined;
+		this.thinkingPicker = undefined;
+		this.pluginsPicker = undefined;
 		this.resume = undefined;
 		this.takeover = undefined;
 		this.labeling = { id: view.meta.id, draft: this.labels[view.meta.id] ?? "" };
@@ -1168,6 +1335,8 @@ export class ChatBoard {
 		};
 		this.input = false;
 		this.picker = undefined;
+		this.thinkingPicker = undefined;
+		this.pluginsPicker = undefined;
 		this.notice = undefined;
 	}
 
@@ -1293,6 +1462,7 @@ export class ChatBoard {
 		this.composing = false;
 		this.input = false;
 		this.picker = undefined;
+		this.thinkingPicker = undefined;
 		this.follow = true;
 		this.note(`took over “${this.labels[meta.id] ?? meta.name}” — terminal pi stopped, session resumed here`);
 		void this.ensureHost();
@@ -1332,8 +1502,13 @@ export class ChatBoard {
 		}
 		const target = this.composing ? undefined : current;
 		if (target && target.meta.status !== "closed") {
+			const queued = target.meta.status === "busy" || Boolean(target.meta.pending);
 			sendPrompt(this.dir, target.meta.id, text, this.instanceId, behavior);
-			this.note(`sent to “${this.labelFor(target)}”`);
+			this.note(
+				queued
+					? `queued ${behavior === "followUp" ? "after the run" : "to steer"} “${this.labelFor(target)}”`
+					: `sent to “${this.labelFor(target)}”`,
+			);
 		} else {
 			const [provider, model] = this.modelChosen
 				? [this.pendingModel?.provider, this.pendingModel?.model]
@@ -1354,6 +1529,8 @@ export class ChatBoard {
 		this.input = false;
 		this.composing = false;
 		this.picker = undefined;
+		this.thinkingPicker = undefined;
+		this.pluginsPicker = undefined;
 		this.pendingModel = undefined;
 		this.modelChosen = false;
 		this.follow = true;
@@ -1418,6 +1595,10 @@ export class ChatBoard {
 	 */
 	async ensureHost(): Promise<void> {
 		if (this.readOnly || this.disabled) return;
+		if (this.hostRestart) {
+			await this.hostRestart;
+			return;
+		}
 		const state = await ensureHost(this.dir, {
 			start: this.autoHost,
 			version: this.version,
@@ -1431,8 +1612,36 @@ export class ChatBoard {
 		this.host = hostIsLive(this.dir);
 	}
 
+	/** Stop and relaunch the chat daemon (`--restart-host`). */
+	async restartChatHost(): Promise<void> {
+		if (this.readOnly || this.disabled) return;
+		if (this.hostRestart) return this.hostRestart;
+		const task = (async () => {
+			const state = await restartHost(this.dir, {
+				start: true,
+				version: this.version,
+			});
+			if (state === "failed") {
+				this.hostProblem = "could not restart the chat host — run pi-dashboardd";
+				this.note(this.hostProblem, "warn");
+			} else {
+				this.hostProblem = undefined;
+				this.note(state === "restarted" ? "restarted the chat host" : "chat host ready");
+			}
+			this.host = hostIsLive(this.dir);
+			this.refresh();
+		})();
+		this.hostRestart = task;
+		try {
+			await task;
+		} finally {
+			if (this.hostRestart === task) this.hostRestart = undefined;
+		}
+	}
+
 	/** Re-check the host occasionally (it may have exited or been started). */
 	maybeCheckHost(now = Date.now()): void {
+		if (this.hostRestart) return;
 		if (now - this.hostCheckAt < 5000) return;
 		this.hostCheckAt = now;
 		this.host = hostIsLive(this.dir);

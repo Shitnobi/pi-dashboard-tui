@@ -8,14 +8,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { ChatBoard } from "../src/chat/board.ts";
-import { attachedClients, attachClient, ensureHost, openChat, renameChat, sendPrompt } from "../src/chat/client.ts";
+import { attachedClients, attachClient, ensureHost, openChat, renameChat, restartHost, sendPrompt } from "../src/chat/client.ts";
 import {
 	chatsRoot,
+	hostIsLive,
 	hostPath,
 	listChatIds,
+	processAlive,
 	parseRecords,
 	readChatLabels,
 	readHiddenChats,
+	readOpenChats,
 	writeHiddenChat,
 	readMeta,
 	streamPath,
@@ -194,6 +197,19 @@ describe("ChatBoard: composing", () => {
 		b.close();
 		assert.deepEqual(takeCommands(dir, meta.id).map((c) => c.cmd), ["close"]);
 		assert.equal(b.selection, undefined, "the tab is gone immediately");
+	});
+
+	it("adds a new chat to the open cache and removes it when closed", () => {
+		const dir = tempDir();
+		const b = board(dir);
+		b.refresh();
+		b.newChat();
+		b.draft = "hello";
+		b.send();
+		const chat = b.selected()!;
+		assert.deepEqual(readOpenChats(dir), [chat.meta.id]);
+		b.close();
+		assert.deepEqual(readOpenChats(dir), []);
 	});
 });
 
@@ -426,6 +442,36 @@ describe("ensureHost", () => {
 			assert.equal(old.signalCode, null, "the daemon was not signalled");
 		} finally {
 			old.kill("SIGKILL");
+		}
+	});
+});
+
+describe("restartHost", () => {
+	it("stops a live host with SIGTERM and starts a fresh one", async () => {
+		const dir = tempDir();
+		const old = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+		try {
+			await new Promise<void>((resolve) => old.once("spawn", () => resolve()));
+			writeHostPresence(dir, { pid: old.pid, version: "0.0.0" });
+			let signalled: NodeJS.Signals | undefined;
+			const state = await restartHost(dir, {
+				waitMs: 0,
+				stopWaitMs: 2000,
+				signalImpl: (pid, sig) => {
+					signalled = sig;
+					process.kill(pid, sig);
+				},
+				spawnImpl: (() => {
+					writeHostPresence(dir, { pid: process.pid, version: "0.5.5" });
+					return { unref() {} };
+				}) as never,
+			});
+			assert.equal(signalled, "SIGTERM", "the old daemon is asked to stop first");
+			assert.equal(state, "restarted");
+			assert.equal(processAlive(old.pid!), false, "the old daemon exited");
+			assert.equal(hostIsLive(dir)?.pid, process.pid, "the new host owns the lock");
+		} finally {
+			if (old.exitCode === null) old.kill("SIGKILL");
 		}
 	});
 });

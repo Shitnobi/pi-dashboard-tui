@@ -52,6 +52,8 @@ export interface AppOptions {
 		cwd?: string;
 		model?: string;
 		role?: string;
+		/** Restart a live chat host on start (--restart-host). */
+		restartHost?: boolean;
 		/** Discover pi sessions running in other terminals (default: interactive only). */
 		external?: boolean;
 		discover?: (now: number) => ExternalSession[];
@@ -180,6 +182,7 @@ export class App implements Dashboard {
 			// --once and the tests stay read-only observers.
 			manage: Boolean(opts.screen),
 			autoHost: (opts.chat?.host ?? "auto") === "auto",
+			restartHost: opts.chat?.restartHost,
 			readOnly: this.readOnly,
 			disabled: opts.chat?.enabled === false,
 			role: opts.chat?.role,
@@ -570,11 +573,13 @@ export class App implements Dashboard {
 			board.clients.length,
 			board.host?.pid ?? 0,
 			view?.meta.seq ?? 0,
+			view?.tail.offset ?? 0,
 			view?.meta.status ?? "",
 			view?.meta.live?.text.length ?? 0,
 			view?.meta.live?.at ?? "",
 			view?.meta.liveThinking?.text.length ?? 0,
 			view?.meta.liveThinking?.at ?? "",
+			view?.meta.pending ? `${view.meta.pending.steering.join("\u0001")}:${view.meta.pending.followUp.join("\u0001")}` : "",
 			Object.entries(view?.meta.extensionStatuses ?? {})
 				.map(([key, text]) => `${key}=${text}`)
 				.join("|"),
@@ -583,7 +588,7 @@ export class App implements Dashboard {
 			board.views
 				.map(
 					(entry) =>
-						`${entry.meta.id}:${entry.meta.status}:${entry.tail.records.length}:${entry.meta.live?.at ?? ""}:${entry.meta.liveThinking?.at ?? ""}`,
+						`${entry.meta.id}:${entry.meta.status}:${entry.tail.offset}:${entry.tail.records.length}:${entry.meta.live?.at ?? ""}:${entry.meta.liveThinking?.at ?? ""}:${entry.meta.pending?.steering.length ?? 0}:${entry.meta.pending?.followUp.length ?? 0}`,
 				)
 				.join(","),
 			records,
@@ -593,6 +598,11 @@ export class App implements Dashboard {
 			board.composing ? 1 : 0,
 			board.takeover ? `${board.takeover.stage}:${board.takeover.error ?? ""}` : "",
 			board.resume ? `${board.resume.choices.length}:${board.resume.cursor}` : "",
+			board.pluginsPicker
+				? `${board.pluginsPicker.cursor}:${board.views
+						.map((entry) => `${entry.meta.extensions?.length ?? 0}:${(entry.meta.extensions ?? []).map((ext) => ext.name).join(",")}`)
+						.join(";")}`
+				: "",
 		].join(":");
 	}
 

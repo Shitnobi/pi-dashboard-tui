@@ -167,6 +167,45 @@ describe("chat page: a conversation", () => {
 		assert.equal(lines(a).filter((l) => /› hi/.test(l)).length, 1, "the input line is not duplicated");
 	});
 
+	it("shows queued mid-inference prompts above the input, not in the transcript", () => {
+		const dir = tempDir();
+		writeState(dir);
+		seedChat(
+			dir,
+			{
+				name: "queued",
+				status: "busy",
+				pending: {
+					steering: ["check the launcher"],
+					followUp: ["then summarise"],
+					updatedAt: new Date().toISOString(),
+				},
+			},
+			[record(1, { k: "user", text: "start" }), record(2, { k: "assistant", text: "working" })],
+		);
+		const a = app(dir);
+		a.chatBoard.refresh();
+		const text = lines(a, 100, 30);
+		const joined = text.join("\n");
+		assert.match(joined, /⏳ steer › check the launcher/);
+		assert.match(joined, /⏳ after › then summarise/);
+		assert.match(joined, /2 queued/);
+		const steer = text.findIndex((line) => line.includes("⏳ steer"));
+		const input = text.findIndex((line) => line.trimStart().startsWith("›"));
+		assert.ok(steer >= 0 && steer < input, "the queue sits above the draft");
+		assert.equal(
+			text.filter((line) => line.includes("check the launcher")).length,
+			1,
+			"it is not also a transcript record",
+		);
+		for (const [w, h] of [[60, 14], [80, 20]] as const) {
+			const frame = a.renderFrame(w, h);
+			assert.equal(frame.lines.length, h);
+			for (const line of frame.lines) assert.ok(visibleWidth(line) <= w);
+			assert.ok(frame.lines.some((line) => stripAnsi(line).includes("steer")), `queued line fits at ${w}x${h}`);
+		}
+	});
+
 	it("moves the caret with the arrows instead of deleting text", () => {
 		const { a } = seeded();
 		press(a, { name: "enter" });
@@ -814,6 +853,63 @@ describe("chat page: extension status", () => {
 		a.chatBoard.refresh();
 		assert.notEqual((a as any).chatFingerprint(), fingerprint);
 		assert.match(lines(a, 140).join("\n"), /⚡ 273 tok\/s/);
+	});
+});
+
+describe("chat page: plugin inspector", () => {
+	it("lists each open chat's loaded plugins and navigates between chats", () => {
+		const dir = tempDir();
+		writeState(dir);
+		const first = seedChat(dir, {
+			name: "first chat",
+			status: "idle",
+			createdAt: "2025-01-01T00:00:00.000Z",
+			extensions: [
+				{ name: "pi-knowledge", commands: ["kb", "kb-render"], scope: "user" },
+				{ name: "pi-memory", commands: ["memory"], scope: "user" },
+			],
+			extensionStatuses: { "qwen4-think": "qwen4-think: low" },
+		});
+		const second = seedChat(dir, {
+			name: "second chat",
+			status: "idle",
+			createdAt: "2025-01-02T00:00:00.000Z",
+			extensions: [{ name: "pi-shepherd", commands: ["shepherd"] }],
+		});
+		const a = app(dir);
+		a.chatBoard.refresh();
+		assert.equal(a.chatBoard.selection, second.id, "newest chat starts selected");
+		press(a, "p");
+		assert.ok(a.chatBoard.pluginsPicker);
+		let body = lines(a, 120, 40).join("\n");
+		assert.match(body, /Plugins in open chat sessions/);
+		assert.match(body, /first chat/);
+		assert.match(body, /second chat/);
+		assert.match(body, /pi-shepherd \(shepherd\)/);
+
+		press(a, { name: "up" });
+		body = lines(a, 120, 40).join("\n");
+		assert.match(body, /pi-knowledge \(kb, kb-render\)/);
+		assert.match(body, /pi-memory \(memory\)/);
+		assert.match(body, /status: qwen4-think=qwen4-think: low/);
+		assert.doesNotMatch(body, /pi-shepherd/);
+
+		press(a, { name: "enter" });
+		assert.equal(a.chatBoard.pluginsPicker, undefined);
+		assert.equal(a.chatBoard.selection, first.id, "enter selects the inspected chat");
+	});
+
+	it("explains when a chat has not reported its plugin list yet and closes with escape", () => {
+		const dir = tempDir();
+		writeState(dir);
+		seedChat(dir, { name: "old host chat", status: "idle" });
+		const a = app(dir);
+		a.chatBoard.refresh();
+		press(a, "p");
+		assert.match(lines(a).join("\n"), /no plugin list reported yet/);
+		press(a, { name: "esc" });
+		assert.equal(a.chatBoard.pluginsPicker, undefined);
+		assert.equal(a.currentPageId, "chat");
 	});
 });
 

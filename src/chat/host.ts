@@ -15,15 +15,23 @@ import os from "node:os";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
 	type ChatCommand,
+	type ChatExtension,
 	type ChatMeta,
 	type ChatRecord,
 	type PromptBehavior,
 	CHAT_FORMAT_VERSION,
+	addOpenChat,
 	appendRecord,
 	ensureChatDir,
 	hostIsLive,
 	listChatIds,
+	openChatsPath,
+	readHiddenChats,
+	readOpenChats,
+	removeOpenChat,
+	writeOpenChats,
 	processAlive,
+	parseContextUsage,
 	readMeta,
 	takeCommands,
 	writeHostPresence,
@@ -32,6 +40,12 @@ import {
 } from "./protocol.ts";
 import { locatePi } from "./locate.ts";
 import { formatSessionStats, harnessCommandsPath, routeSlashCommand, type SlashRoute } from "./commands.ts";
+import {
+	isQwen4Model,
+	isQwen4ThinkingSetting,
+	QWEN4_THINK_COMMAND,
+	type Qwen4ThinkingSetting,
+} from "./thinking.ts";
 import { formatTokenSpeed, parseTokenSpeedStatus } from "../tokenspeed.ts";
 import { stripAnsi } from "../text.ts";
 
@@ -88,6 +102,15 @@ interface Session {
 	 * through optimistically instead of being refused.
 	 */
 	harnessCommands?: Set<string>;
+	/** Background `get_session_stats` requests whose responses must stay out of the transcript. */
+	contextRequests: Set<string>;
+	/**
+	 * An idle prompt was written to `stream.jsonl` immediately; its pi
+	 * `message_start` is still due, and must not create a second user record.
+	 */
+	recordedPrompt?: { text: string; at: number };
+	/** Who sent queued prompts, so their later user record keeps the attribution. */
+	promptOrigins: Array<{ text: string; by: string; at: number }>;
 }
 
 interface InferenceRun {
@@ -99,9 +122,80 @@ interface InferenceRun {
 }
 
 const LOG_MAX = 400;
+/** Upper bound on the live reasoning preview written into meta.json. */
+const LIVE_THINKING_MAX = 4000;
 const TOOL_PREVIEW = 200;
 const META_FLUSH_MS = 250;
 const CLOSE_GRACE_MS = 3000;
+
+function extensionNameFrom(info: Record<string, unknown>): string {
+	const pathValue = typeof info.path === "string" ? info.path.trim() : "";
+	const sourceValue = typeof info.source === "string" ? info.source.trim() : "";
+	const origin = typeof info.origin === "string" ? info.origin : "";
+	const raw = origin === "package" && sourceValue && sourceValue !== "auto" ? sourceValue : pathValue || sourceValue;
+	if (!raw) return "extension";
+	const parts = raw.replace(/[\\/]+$/, "").split(/[\\/]/);
+	const base = parts.pop() ?? raw;
+	let clean = base.replace(/\.(?:[cm]?[jt]sx?)$/i, "");
+	// Package entrypoints are usually <package>/index.ts; name the package.
+	if (clean === "index" && parts.length > 0) clean = parts.pop() ?? clean;
+	return clean || "extension";
+}
+
+/** Turn pi's get_commands payload into the deduplicated plugin list per chat. */
+export function extensionsFromGetCommands(data: unknown): ChatExtension[] {
+	if (!data || typeof data !== "object") return [];
+	const record = data as Record<string, unknown>;
+	const out: ChatExtension[] = [];
+	const find = (pathValue?: string, sourceValue?: string, name?: string): ChatExtension | undefined =>
+		out.find(
+			(entry) =>
+				(pathValue !== undefined && entry.path === pathValue) ||
+				(sourceValue !== undefined && sourceValue !== "auto" && entry.source === sourceValue) ||
+				(name !== undefined && entry.name === name),
+		);
+	const add = (info: Record<string, unknown>, commandName?: string): void => {
+		const pathValue = typeof info.path === "string" && info.path.trim() ? info.path.trim().slice(0, 500) : undefined;
+		const sourceValue = typeof info.source === "string" && info.source.trim() ? info.source.trim().slice(0, 500) : undefined;
+		const name = extensionNameFrom(info);
+		let entry = find(pathValue, sourceValue, undefined);
+		if (!entry) {
+			entry = { name };
+			out.push(entry);
+		}
+		if (pathValue && !entry.path) entry.path = pathValue;
+		if (sourceValue && !entry.source) entry.source = sourceValue;
+		const scope = typeof info.scope === "string" && info.scope.trim() ? info.scope.trim().slice(0, 40) : undefined;
+		const origin = typeof info.origin === "string" && info.origin.trim() ? info.origin.trim().slice(0, 40) : undefined;
+		if (scope && !entry.scope) entry.scope = scope;
+		if (origin && !entry.origin) entry.origin = origin;
+		if (commandName) {
+			const commands = entry.commands ?? (entry.commands = []);
+			if (!commands.includes(commandName) && commands.length < 50) commands.push(commandName);
+		}
+	};
+	// Commands carry source metadata (package/source/scope) for the extension.
+	if (Array.isArray(record.commands)) {
+		for (const command of record.commands) {
+			if (!command || typeof command !== "object") continue;
+			const entry = command as Record<string, unknown>;
+			if (entry.source !== "extension") continue;
+			const info = entry.sourceInfo && typeof entry.sourceInfo === "object" ? (entry.sourceInfo as Record<string, unknown>) : {};
+			const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim().slice(0, 80) : undefined;
+			add(info, name);
+		}
+	}
+	// Newer pi also returns every loaded extension path, including ones that
+	// register no commands at all.
+	if (Array.isArray(record.extensions)) {
+		for (const item of record.extensions) {
+			if (typeof item === "string" && item.trim()) add({ path: item.trim() });
+			else if (item && typeof item === "object") add(item as Record<string, unknown>);
+		}
+	}
+	out.sort((a, b) => a.name.localeCompare(b.name));
+	return out;
+}
 
 /** Flatten a pi content value (string | block array) into plain text. */
 export function contentText(content: unknown): string {
@@ -256,6 +350,9 @@ export class ChatHost {
 		// Adopt chats whose host died: their status is a lie until we own them.
 		for (const id of listChatIds(this.opts.dir)) this.known.add(id);
 
+		// Reopen every chat that was open when the previous host stopped or died.
+		this.restoreOpenChats();
+
 		this.timer = setInterval(() => this.poll(), this.opts.pollMs);
 
 		const onSignal = (): void => this.stop("signal");
@@ -292,6 +389,8 @@ export class ChatHost {
 		this.presenceTimer = undefined;
 
 		for (const session of this.sessions.values()) {
+			session.meta.pending = undefined;
+			session.promptOrigins = [];
 			this.note(session, "warn", `host ${reason}: chat suspended (the conversation is kept)`);
 			session.meta.status = "closed";
 			session.meta.statusSince = new Date().toISOString();
@@ -366,6 +465,9 @@ export class ChatHost {
 			case "model":
 				this.changeModel(command.chatId, command.provider, command.model, command.by);
 				return;
+			case "thinking":
+				this.changeThinking(command.chatId, command.level, command.by);
+				return;
 			case "close":
 				this.closeChat(command.chatId, command.by);
 				return;
@@ -382,6 +484,48 @@ export class ChatHost {
 			}
 			default:
 				return;
+		}
+	}
+
+	private restoreOpenChats(): void {
+		let cached = readOpenChats(this.opts.dir);
+		const hidden = readHiddenChats(this.opts.dir);
+		if (!fs.existsSync(openChatsPath(this.opts.dir))) {
+			// Upgrade path: hosts before the cache existed did not write it. Seed
+			// from the chats that still look open (not closed, not hidden).
+			cached = [];
+			for (const id of listChatIds(this.opts.dir)) {
+				if (hidden[id] !== undefined) continue;
+				const meta = readMeta(this.opts.dir, id);
+				if (meta && meta.status !== "closed") cached.push(id);
+			}
+			if (cached.length > 0) writeOpenChats(this.opts.dir, cached);
+		}
+		if (cached.length === 0) return;
+		for (const id of cached) {
+			if (this.sessions.has(id)) continue;
+			if (hidden[id] !== undefined) {
+				// A hidden tab was closed outside the normal close path; do not resurrect it.
+				removeOpenChat(this.opts.dir, id);
+				continue;
+			}
+			const meta = readMeta(this.opts.dir, id);
+			if (!meta) {
+				removeOpenChat(this.opts.dir, id);
+				continue;
+			}
+			const now = new Date().toISOString();
+			meta.status = "starting";
+			meta.statusSince = now;
+			meta.updatedAt = now;
+			meta.hostPid = process.pid;
+			meta.piPid = undefined;
+			meta.endedAt = undefined;
+			meta.pending = undefined;
+			meta.lastError = undefined;
+			if (meta.resumeFile && !fs.existsSync(meta.resumeFile)) meta.resumeFile = undefined;
+			if (!fs.existsSync(meta.cwd)) meta.cwd = this.opts.defaultCwd;
+			this.spawnSession(meta);
 		}
 	}
 
@@ -413,8 +557,11 @@ export class ChatHost {
 		meta.thinking = command.thinking ?? meta.thinking;
 		meta.resumeFile = command.resumeFile ?? meta.resumeFile;
 		meta.resumedFrom = command.resumedFrom ?? meta.resumedFrom;
+		// A new child has no queued messages: pending entries from a dead host are stale.
+		meta.pending = undefined;
 		meta.hostPid = process.pid;
 		if (!fs.existsSync(meta.cwd)) meta.cwd = this.opts.defaultCwd;
+		addOpenChat(this.opts.dir, command.chatId);
 		this.spawnSession(meta);
 	}
 
@@ -471,10 +618,13 @@ export class ChatHost {
 			thinking: "",
 			emitted: false,
 			startedCalls: new Map(),
+			recordedPrompt: undefined,
+			promptOrigins: [],
 			outbox: [],
 			metaDirtyAt: 0,
 			closed: false,
 			rpcSeq: 0,
+			contextRequests: new Set(),
 		};
 		this.sessions.set(meta.id, session);
 		this.known.add(meta.id);
@@ -505,6 +655,8 @@ export class ChatHost {
 		if (session.closed) return;
 		session.closed = true;
 		this.sessions.delete(session.id);
+		// The child ended on its own: the chat is no longer open.
+		removeOpenChat(this.opts.dir, session.id);
 		const how = signal ? `signal ${signal}` : `code ${code ?? "?"}`;
 		this.note(session, code === 0 ? "info" : "error", `pi exited (${how})`);
 		// The definitive end of the session: print the final stats line from the
@@ -542,15 +694,24 @@ export class ChatHost {
 		// that performs the action, or to the harness extension that has it.
 		const route = routeSlashCommand(text);
 		if (route && this.applySlashRoute(session, route)) return;
-		// A prompt sent to an idle chat starts a new inference run. Follow-ups sent
-		// while pi is still working belong to the run already in flight.
-		if (session.meta.status !== "busy") {
+		// A prompt sent while pi is working is queued in pi and must not enter the
+		// transcript yet. It is shown in `meta.pending` and becomes a user record
+		// only when pi emits the `message_start` that actually delivers it.
+		const processing =
+			session.streaming || session.meta.status === "busy" || Boolean(session.meta.pending);
+		if (!processing) {
 			session.inference = { startedAt: Date.now(), samples: 0, sum: 0, slowest: Infinity, highest: 0 };
+			this.pushRecord(session, { k: "user", text, by });
+			session.meta.prompts += 1;
+			session.recordedPrompt = { text, at: Date.now() };
+		} else {
+			// Keep `recordedPrompt`: an idle prompt written a moment ago may still be
+			// waiting for its message_start even though this second prompt is queued.
+			session.promptOrigins.push({ text, by, at: Date.now() });
+			if (session.promptOrigins.length > 32) session.promptOrigins.shift();
 		}
-		this.pushRecord(session, { k: "user", text, by });
-		session.meta.prompts += 1;
 		const command: Record<string, unknown> = {
-			id: `prompt-${session.meta.seq}`,
+			id: this.rpcId(session, "prompt"),
 			type: "prompt",
 			message: text,
 		};
@@ -560,11 +721,68 @@ export class ChatHost {
 		// streaming that omits this, so the decision must not depend only on the
 		// message events we happen to have seen: a chat that is busy but has not
 		// emitted its first message yet is already streaming inside pi.
-		const processing = session.streaming || session.meta.status === "busy";
 		if (processing) command.streamingBehavior = behavior ?? "steer";
 		this.send(session, command);
 		this.setStatus(session, id, "busy", undefined);
 		this.flushMeta(session, true);
+	}
+
+	/** Mirror pi's pending steering/follow-up queues into meta for every dashboard. */
+	private setPending(session: Session, steering: string[], followUp: string[]): void {
+		const clean = (list: string[]): string[] =>
+			list.map((text) => text.replace(/\r/g, "").trim()).filter(Boolean).slice(0, 16);
+		const nextSteering = clean(steering);
+		const nextFollowUp = clean(followUp);
+		const prior = session.meta.pending;
+		if (nextSteering.length === 0 && nextFollowUp.length === 0) {
+			if (!prior) return;
+			session.meta.pending = undefined;
+		} else if (
+			prior &&
+			prior.steering.length === nextSteering.length &&
+			prior.followUp.length === nextFollowUp.length &&
+			prior.steering.every((text, i) => text === nextSteering[i]) &&
+			prior.followUp.every((text, i) => text === nextFollowUp[i])
+		) {
+			return;
+		} else {
+			session.meta.pending = { steering: nextSteering, followUp: nextFollowUp, updatedAt: new Date().toISOString() };
+		}
+		this.flushMeta(session, true);
+	}
+
+	/** Consume the sender recorded for a queued prompt that pi just delivered. */
+	private takePromptOrigin(session: Session, text: string): string | undefined {
+		const cutoff = Date.now() - 5 * 60_000;
+		session.promptOrigins = session.promptOrigins.filter((entry) => entry.at >= cutoff);
+		const exact = session.promptOrigins.findIndex((entry) => entry.text === text);
+		if (exact >= 0) return session.promptOrigins.splice(exact, 1)[0]!.by;
+		// Prompt templates may expand between the command and pi's queue.
+		if (session.promptOrigins.length === 1) return session.promptOrigins.shift()!.by;
+		return undefined;
+	}
+
+	/** The delivery event can race the queue_update; remove the text defensively. */
+	private removePendingText(session: Session, text: string): void {
+		const pending = session.meta.pending;
+		if (!pending) return;
+		// Remove one occurrence, not every duplicate: two identical queued prompts
+		// are two separate queue entries.
+		let removed = false;
+		const once = (list: string[]): string[] => {
+			if (removed) return list;
+			const index = list.indexOf(text);
+			if (index < 0) return list;
+			removed = true;
+			return [...list.slice(0, index), ...list.slice(index + 1)];
+		};
+		const steering = once(pending.steering);
+		const followUp = once(pending.followUp);
+		if (!removed) return;
+		session.meta.pending =
+			steering.length === 0 && followUp.length === 0
+				? undefined
+				: { steering, followUp, updatedAt: new Date().toISOString() };
 	}
 
 	/**
@@ -610,6 +828,67 @@ export class ChatHost {
 		return `${prefix}-${session.rpcSeq}`;
 	}
 
+	/** Ask pi for context occupancy without adding a transcript note. */
+	private requestContextUsage(session: Session): void {
+		if (session.closed) return;
+		// A dead child should not grow the pending set forever.
+		if (session.contextRequests.size > 16) session.contextRequests.clear();
+		const id = this.rpcId(session, "context");
+		session.contextRequests.add(id);
+		this.send(session, { id, type: "get_session_stats" });
+	}
+
+	/** Keep the static window visible even before the first usage response. */
+	private updateContextWindow(session: Session, raw: unknown): void {
+		if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return;
+		const prior = session.meta.contextUsage;
+		const sameWindow = prior?.contextWindow === raw;
+		session.meta.contextUsage = {
+			tokens: sameWindow ? (prior?.tokens ?? null) : null,
+			contextWindow: raw,
+			percent: sameWindow ? (prior?.percent ?? null) : null,
+		};
+	}
+
+	/**
+	 * Send the Qwen4 level to the extension command in this chat's own pi child.
+	 * Extension commands execute immediately (even mid-stream) and never become
+	 * a user prompt, so this is safe to send without adding transcript noise.
+	 */
+	private changeThinking(id: string, setting: Qwen4ThinkingSetting, by: string): void {
+		const session = this.sessions.get(id);
+		if (!session) {
+			this.noteToFile(id, "warn", "thinking change ignored: this chat has no live session (open it again)");
+			return;
+		}
+		if (!isQwen4ThinkingSetting(setting)) {
+			this.note(session, "warn", "thinking change ignored: unknown Qwen4 level");
+			return;
+		}
+		if (!isQwen4Model(session.meta.model)) {
+			this.note(session, "warn", "qwen4-think: the active model is not Qwen4");
+			return;
+		}
+		if (!session.harnessCommands) {
+			this.note(session, "warn", "qwen4-think: pi has not reported its commands yet; try again in a moment");
+			return;
+		}
+		if (!session.harnessCommands.has(QWEN4_THINK_COMMAND)) {
+			this.note(
+				session,
+				"warn",
+				"qwen4-think: the pi-qwen4-thinking extension is not loaded in this chat (restart the chat after installing it)",
+			);
+			return;
+		}
+		this.opts.log(`${id}: ${by || "someone"} set qwen4 thinking to ${setting}`);
+		this.send(session, {
+			id: this.rpcId(session, "thinking"),
+			type: "prompt",
+			message: `/${QWEN4_THINK_COMMAND} ${setting}`,
+		});
+	}
+
 	/** Ask pi itself to switch model; meta follows the response, not the request. */
 	private changeModel(id: string, provider: string, model: string, by: string): void {
 		const session = this.sessions.get(id);
@@ -636,6 +915,7 @@ export class ChatHost {
 	}
 
 	private closeChat(id: string, by: string): void {
+		removeOpenChat(this.opts.dir, id);
 		const session = this.sessions.get(id);
 		if (!session) {
 			const meta = readMeta(this.opts.dir, id);
@@ -651,6 +931,8 @@ export class ChatHost {
 		this.note(session, "info", `closed by ${by || "someone"}`);
 		this.closeSession(session, "closed", false);
 		this.sessions.delete(id);
+		session.meta.pending = undefined;
+		session.promptOrigins = [];
 		this.setStatus(session, id, "closed", undefined);
 		session.meta.endedAt = new Date().toISOString();
 		this.flushMeta(session, true);
@@ -750,6 +1032,7 @@ export class ChatHost {
 				const aborted = Boolean(event?.aborted) || session.meta.status === "aborted";
 				const status = aborted ? "aborted" : session.meta.status === "error" ? "error" : "idle";
 				this.setStatus(session, session.id, status, undefined);
+				this.requestContextUsage(session);
 				return;
 			}
 
@@ -759,6 +1042,24 @@ export class ChatHost {
 					session.live = "";
 					session.thinking = "";
 					session.streaming = true;
+					return;
+				}
+				if (event?.message?.role === "user") {
+					const text = contentText(event.message.content).trim();
+					if (!text) return;
+					// An idle prompt was already written when it was sent. This event is
+					// that message finally starting, not a second prompt.
+					const recorded = session.recordedPrompt;
+					if (recorded && Date.now() - recorded.at <= 15_000) {
+						session.recordedPrompt = undefined;
+						return;
+					}
+					session.recordedPrompt = undefined;
+					const by = this.takePromptOrigin(session, text) ?? "dashboard";
+					this.pushRecord(session, { k: "user", text, by });
+					session.meta.prompts += 1;
+					this.removePendingText(session, text);
+					this.flushMeta(session, true);
 				}
 				return;
 			}
@@ -884,6 +1185,15 @@ export class ChatHost {
 				return;
 			}
 
+			case "queue_update": {
+				const list = (value: unknown): string[] =>
+					Array.isArray(value)
+						? value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+						: [];
+				this.setPending(session, list(event?.steering), list(event?.followUp));
+				return;
+			}
+
 			case "compaction_start":
 				this.note(session, "info", `compacting (${event.reason ?? "auto"})…`);
 				return;
@@ -894,6 +1204,9 @@ export class ChatHost {
 					event.aborted || event.errorMessage ? "warn" : "info",
 					event.errorMessage ? `compaction failed: ${event.errorMessage}` : event.aborted ? "compaction aborted" : "compacted",
 				);
+				// After compaction pi reports tokens/percent as null until the next
+				// assistant response; refresh now so stale pre-compaction numbers go.
+				this.requestContextUsage(session);
 				return;
 
 			case "auto_retry_start":
@@ -961,6 +1274,7 @@ export class ChatHost {
 					const data = event.data;
 					if (typeof data.model?.id === "string") session.meta.model = data.model.id;
 					if (typeof data.model?.provider === "string") session.meta.provider = data.model.provider;
+					this.updateContextWindow(session, data.model?.contextWindow);
 					if (typeof data.thinkingLevel === "string") session.meta.thinking = data.thinkingLevel;
 					// pi is authoritative about whether a run is in flight. Adopting it
 					// covers a host that attached to a chat mid-run, where no
@@ -980,18 +1294,33 @@ export class ChatHost {
 					} else {
 						this.flushMeta(session, true);
 					}
+					this.requestContextUsage(session);
 					return;
 				}
-				if (event.command === "get_commands" && event.success && Array.isArray(event.data?.commands)) {
-					const names = (event.data.commands as unknown[])
-						.map((entry) => (entry && typeof (entry as any).name === "string" ? String((entry as any).name) : ""))
-						.filter((name) => name !== "");
-					session.harnessCommands = new Set(names);
+				if (event.command === "get_commands" && event.success && event.data) {
+					if (Array.isArray((event.data as any).commands)) {
+						const names = ((event.data as any).commands as unknown[])
+							.map((entry) => (entry && typeof (entry as any).name === "string" ? String((entry as any).name) : ""))
+							.filter((name) => name !== "");
+						session.harnessCommands = new Set(names);
+					}
+					const extensions = extensionsFromGetCommands(event.data);
+					session.meta.extensions = extensions.length > 0 ? extensions : undefined;
+					this.flushMeta(session, true);
 					return;
 				}
-				if (event.command === "get_session_stats" && event.success && event.data) {
-					this.note(session, "info", formatSessionStats(event.data));
-					return;
+				if (event.command === "get_session_stats") {
+					const id = typeof event.id === "string" ? event.id : "";
+					const background = id !== "" && session.contextRequests.delete(id);
+					if (event.success && event.data) {
+						session.meta.contextUsage = parseContextUsage(event.data.contextUsage);
+						this.flushMeta(session, true);
+						if (!background) this.note(session, "info", formatSessionStats(event.data));
+						return;
+					}
+					// Background polls are silent; a user-requested /session still
+					// falls through to the normal error note.
+					if (background) return;
 				}
 				if (event.command === "export_html" && event.success) {
 					const file = typeof event.data?.path === "string" ? event.data.path : "";
@@ -1005,11 +1334,13 @@ export class ChatHost {
 						event.data?.cancelled ? "new session cancelled" : "started a new pi session (the transcript continues here)",
 					);
 					// The replacement session may live in a new file; ask which.
+					session.meta.contextUsage = undefined;
 					this.send(session, { id: this.rpcId(session, "state"), type: "get_state" });
 					return;
 				}
 				if (event.command === "clone" && event.success) {
 					this.note(session, "info", event.data?.cancelled ? "clone cancelled" : "cloned the current session");
+					session.meta.contextUsage = undefined;
 					this.send(session, { id: this.rpcId(session, "state"), type: "get_state" });
 					return;
 				}
@@ -1017,8 +1348,10 @@ export class ChatHost {
 					const data = event.data.model && typeof event.data.model === "object" ? event.data.model : event.data;
 					if (typeof data.provider === "string") session.meta.provider = data.provider;
 					if (typeof data.id === "string") session.meta.model = data.id;
+					this.updateContextWindow(session, data.contextWindow);
 					this.note(session, "info", `model → ${session.meta.provider ?? "?"}/${session.meta.model ?? "?"}`);
 					this.flushMeta(session, true);
+					this.requestContextUsage(session);
 					return;
 				}
 				// A pi too old to know get_commands simply has no command list; stay quiet
@@ -1110,6 +1443,11 @@ export class ChatHost {
 			session.meta.statusSince = now;
 			session.meta.updatedAt = now;
 			session.meta.lastError = error;
+			if (status === "error" || status === "aborted" || status === "closed") {
+				session.meta.pending = undefined;
+				session.recordedPrompt = undefined;
+				session.promptOrigins = [];
+			}
 			if (status !== "busy") {
 				session.meta.live = undefined;
 				session.meta.liveThinking = undefined;
@@ -1139,8 +1477,12 @@ export class ChatHost {
 		session.meta.hostPid = process.pid;
 		if (session.live.trim()) session.meta.live = { text: session.live.slice(-2000), at: now_ };
 		else session.meta.live = undefined;
-		// No tail slice here: the user asked to read the reasoning as it arrives.
-		if (session.thinking.trim()) session.meta.liveThinking = { text: session.thinking, at: now_ };
+		// Keep the newest reasoning for the live preview, but do not rewrite an
+		// ever-growing meta.json (and have every dashboard re-read it) on each
+		// flush. The completed reasoning still goes into the transcript record.
+		if (session.thinking.trim()) {
+			session.meta.liveThinking = { text: session.thinking.slice(-LIVE_THINKING_MAX), at: now_ };
+		}
 		else session.meta.liveThinking = undefined;
 		try {
 			writeMeta(this.opts.dir, session.meta);

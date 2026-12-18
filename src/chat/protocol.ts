@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import type { Qwen4ThinkingSetting } from "./thinking.ts";
 
 export const CHAT_FORMAT_VERSION = 1;
 
@@ -34,6 +35,37 @@ export function isEnded(status: ChatStatus): boolean {
 	return status === "closed";
 }
 
+/** Prompts pi has accepted but not yet delivered to the model. */
+export interface PendingPrompts {
+	/** Delivered after the current assistant turn's tool calls, before the next LLM call. */
+	steering: string[];
+	/** Delivered only when the agent has no more tool calls or steering messages. */
+	followUp: string[];
+	updatedAt: string;
+}
+
+/** One extension/plugin loaded in a chat's pi child. */
+export interface ChatExtension {
+	/** Display name derived from the package/source basename. */
+	name: string;
+	path?: string;
+	source?: string;
+	scope?: string;
+	origin?: string;
+	/** Slash commands this extension registered. */
+	commands?: string[];
+}
+
+/** Current context-window occupancy reported by pi's `get_session_stats`. */
+export interface ChatContextUsage {
+	/** Estimated tokens in the current context; null after compaction until the next response. */
+	tokens: number | null;
+	/** Model context window in tokens. */
+	contextWindow: number;
+	/** Percentage of the window in use; null when `tokens` is unknown. */
+	percent: number | null;
+}
+
 export interface ChatMeta {
 	v: number;
 	id: string;
@@ -43,6 +75,8 @@ export interface ChatMeta {
 	provider?: string;
 	model?: string;
 	thinking?: string;
+	/** Latest context occupancy for this chat, refreshed from pi. */
+	contextUsage?: ChatContextUsage;
 	status: ChatStatus;
 	statusSince: string;
 	createdAt: string;
@@ -56,6 +90,8 @@ export interface ChatMeta {
 	live?: { text: string; at: string };
 	/** Assistant reasoning still arriving. Cleared when the record is written. */
 	liveThinking?: { text: string; at: string };
+	/** Prompts pi is holding for this chat, not yet in the transcript. */
+	pending?: PendingPrompts;
 	/**
 	 * The latest plain-text status each pi extension published with
 	 * `ctx.ui.setStatus(key, text)`. The tokens-per-second plugin writes
@@ -63,6 +99,8 @@ export interface ChatMeta {
 	 * strips terminal colour codes, and an undefined/empty status removes it.
 	 */
 	extensionStatuses?: Record<string, string>;
+	/** Extensions/plugins loaded in this chat's pi child (from get_commands). */
+	extensions?: ChatExtension[];
 	lastError?: string;
 	endedAt?: string;
 	/** Monotonic counter of records written into stream.jsonl. */
@@ -126,6 +164,7 @@ export type ChatCommand =
 	| { v: number; cmd: "prompt"; chatId: string; text: string; by: string; behavior?: PromptBehavior }
 	| { v: number; cmd: "abort"; chatId: string; by: string }
 	| { v: number; cmd: "model"; chatId: string; provider: string; model: string; by: string }
+	| { v: number; cmd: "thinking"; chatId: string; level: Qwen4ThinkingSetting; by: string }
 	| { v: number; cmd: "close"; chatId: string; by: string }
 	| { v: number; cmd: "rename"; chatId: string; name: string; by: string };
 
@@ -184,6 +223,15 @@ export function labelsPath(dir: string): string {
 }
 
 /**
+ * Chats that were open (had a live tab) when the host last ran. Written as
+ * soon as a chat is opened and removed when it is deliberately closed, so a
+ * later host — after a clean shutdown or an ungraceful kill — can reopen them.
+ */
+export function openChatsPath(dir: string): string {
+	return path.join(dir, "open-chats.json");
+}
+
+/**
  * Tabs hidden from this machine's dashboard. Close is a view action: the
  * transcript and the terminal session stay untouched. Keeping the list per
  * host means a dashboard on the same machine agrees with itself after a
@@ -237,6 +285,78 @@ function stringMap(value: unknown, maxEntries = 16, maxLength = 200): Record<str
 	return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** Tolerant reader for pi's `contextUsage`; a bad value must not blank a chat. */
+export function parseContextUsage(value: unknown): ChatContextUsage | undefined {
+	if (!isRecord(value)) return undefined;
+	const contextWindow = num(value.contextWindow);
+	if (contextWindow === undefined || contextWindow <= 0) return undefined;
+	const rawTokens = value.tokens === null ? null : num(value.tokens);
+	const rawPercent = value.percent === null ? null : num(value.percent);
+	return {
+		tokens: rawTokens !== null && rawTokens !== undefined && rawTokens >= 0 ? rawTokens : null,
+		contextWindow,
+		percent: rawPercent !== null && rawPercent !== undefined && rawPercent >= 0 ? rawPercent : null,
+	};
+}
+
+/** Pending queue text is display/audit data, so cap hand-edited meta too. */
+function pendingPrompts(value: unknown): PendingPrompts | undefined {
+	if (!isRecord(value)) return undefined;
+	const list = (raw: unknown): string[] => {
+		if (!Array.isArray(raw)) return [];
+		const out: string[] = [];
+		for (const entry of raw) {
+			if (typeof entry !== "string") continue;
+			const text = entry.replace(/\r/g, "").trim();
+			if (text) out.push(text.slice(0, 4000));
+			if (out.length >= 16) break;
+		}
+		return out;
+	};
+	const steering = list(value.steering);
+	const followUp = list(value.followUp);
+	if (steering.length === 0 && followUp.length === 0) return undefined;
+	return { steering, followUp, updatedAt: str(value.updatedAt) ?? new Date().toISOString() };
+}
+
+function parseExtensions(value: unknown): ChatExtension[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const out: ChatExtension[] = [];
+	const seen = new Set<string>();
+	for (const entry of value) {
+		if (out.length >= 100) break;
+		let item: ChatExtension | undefined;
+		if (typeof entry === "string") {
+			const name = entry.trim().slice(0, 120);
+			if (name) item = { name };
+		} else if (isRecord(entry)) {
+			const name = str(entry.name)?.slice(0, 120);
+			if (name) {
+				const commands = Array.isArray(entry.commands)
+					? entry.commands
+							.filter((value): value is string => typeof value === "string" && value.trim() !== "")
+							.map((value) => value.trim().slice(0, 80))
+							.slice(0, 50)
+					: undefined;
+				item = {
+					name,
+					path: str(entry.path)?.slice(0, 500),
+					source: str(entry.source)?.slice(0, 500),
+					scope: str(entry.scope)?.slice(0, 40),
+					origin: str(entry.origin)?.slice(0, 40),
+					commands: commands && commands.length > 0 ? commands : undefined,
+				};
+			}
+		}
+		if (!item) continue;
+		const key = `${item.name}:${item.path ?? item.source ?? ""}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(item);
+	}
+	return out.length > 0 ? out : undefined;
+}
+
 /**
  * Tolerant reader: a meta.json written by a newer version, or one caught
  * mid-replace, must not blank out a tab. Missing pieces are filled in from the
@@ -258,6 +378,7 @@ export function parseMeta(raw: unknown, fallbackId: string): ChatMeta | undefine
 		provider: str(raw.provider),
 		model: str(raw.model),
 		thinking: str(raw.thinking),
+		contextUsage: parseContextUsage(raw.contextUsage),
 		status: status && CHAT_STATUSES.includes(status) ? status : "closed",
 		statusSince: str(raw.statusSince) ?? now,
 		createdAt: str(raw.createdAt) ?? now,
@@ -271,7 +392,9 @@ export function parseMeta(raw: unknown, fallbackId: string): ChatMeta | undefine
 		liveThinking: liveThinking
 			? { text: liveThinking, at: str(raw.liveThinking && (raw.liveThinking as any).at) ?? now }
 			: undefined,
+		pending: pendingPrompts(raw.pending),
 		extensionStatuses: stringMap(raw.extensionStatuses),
+		extensions: parseExtensions(raw.extensions),
 		lastError: str(raw.lastError),
 		endedAt: str(raw.endedAt),
 		seq: num(raw.seq) ?? 0,
@@ -325,6 +448,61 @@ export function readHiddenChats(dir: string): Record<string, string> {
 	} catch {
 		return {};
 	}
+}
+
+/** Ids of chats currently marked open, tolerant of missing/corrupt/wrong-shaped files. */
+export function readOpenChats(dir: string): string[] {
+	try {
+		const raw: unknown = JSON.parse(fs.readFileSync(openChatsPath(dir), "utf8"));
+		const list = Array.isArray(raw)
+			? raw
+			: isRecord(raw) && Array.isArray(raw.chats)
+				? raw.chats
+				: [];
+		const out: string[] = [];
+		const seen = new Set<string>();
+		for (const value of list) {
+			if (typeof value !== "string") continue;
+			const id = value.trim();
+			if (!isChatId(id) || seen.has(id)) continue;
+			seen.add(id);
+			out.push(id);
+			if (out.length >= 200) break;
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+export function writeOpenChats(dir: string, ids: readonly string[]): void {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const value of ids) {
+		const id = value.trim();
+		if (!isChatId(id) || seen.has(id)) continue;
+		seen.add(id);
+		out.push(id);
+		if (out.length >= 200) break;
+	}
+	writeJsonAtomic(openChatsPath(dir), { v: CHAT_FORMAT_VERSION, chats: out });
+}
+
+/** Record a chat as open immediately (idempotent). */
+export function addOpenChat(dir: string, id: string): void {
+	const clean = id.trim();
+	if (!isChatId(clean)) return;
+	const ids = readOpenChats(dir);
+	if (ids.includes(clean)) return;
+	ids.push(clean);
+	writeOpenChats(dir, ids);
+}
+
+/** Remove a deliberately closed chat from the cache (idempotent). */
+export function removeOpenChat(dir: string, id: string): void {
+	const ids = readOpenChats(dir);
+	const next = ids.filter((entry) => entry !== id);
+	if (next.length !== ids.length) writeOpenChats(dir, next);
 }
 
 /** Hide or show one tab on this host, preserving what other dashboards wrote. */
@@ -414,24 +592,45 @@ export function appendRecord(dir: string, id: string, record: ChatRecord): void 
  * mid-append) is dropped silently; the next poll picks it up complete.
  */
 export function parseRecords(text: string): ChatRecord[] {
-	const out: ChatRecord[] = [];
+	return parseRecordsWithOffsets(text).map((entry) => entry.record);
+}
+
+/**
+ * Parse transcript text and keep the byte offset of each line, so a reader can
+ * drop old records from memory yet still page them back from disk by seeking to
+ * the first retained record's offset.
+ */
+export function parseRecordsWithOffsets(
+	text: string,
+	baseOffset = 0,
+): Array<{ record: ChatRecord; offset: number }> {
+	const out: Array<{ record: ChatRecord; offset: number }> = [];
 	const lines = text.split("\n");
+	let offset = baseOffset;
 	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i]!.trim();
-		if (!line) continue;
+		const raw = lines[i]!;
+		const line = raw.trim();
+		const next = offset + Buffer.byteLength(raw, "utf8") + (i < lines.length - 1 ? 1 : 0);
+		if (!line) {
+			offset = next;
+			continue;
+		}
 		const last = i === lines.length - 1;
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
 		} catch {
 			// Only the final line may legitimately be incomplete.
-			if (!last) continue;
-			continue;
+			if (!last) {
+				offset = next;
+				continue;
+			}
 		}
-		if (!isRecord(parsed)) continue;
-		const kind = str(parsed.k) as ChatRecordKind | undefined;
-		if (!kind) continue;
-		out.push(parsed as unknown as ChatRecord);
+		if (parsed !== undefined && isRecord(parsed)) {
+			const kind = str(parsed.k) as ChatRecordKind | undefined;
+			if (kind) out.push({ record: parsed as unknown as ChatRecord, offset });
+		}
+		offset = next;
 	}
 	return out;
 }

@@ -16,14 +16,17 @@ import {
 	type ChatRecord,
 	type ClientPresence,
 	type PromptBehavior,
+	addOpenChat,
 	clientPath,
 	clientsDir,
 	ensureChatDir,
 	hostIsLive,
 	newChatId,
 	newInstanceId,
+	processAlive,
 	readClients,
 	readMeta,
+	removeOpenChat,
 	stringifyRecord,
 	streamPath,
 	writeCommand,
@@ -33,6 +36,7 @@ import {
 } from "./protocol.ts";
 import { deriveChatName } from "./read.ts";
 import { nodeCommand } from "./locate.ts";
+import type { Qwen4ThinkingSetting } from "./thinking.ts";
 
 export interface OpenChatOptions {
 	cwd: string;
@@ -120,6 +124,7 @@ export function openChat(dir: string, opts: OpenChatOptions): ChatMeta {
 		}
 	}
 	writeMeta(dir, meta);
+	addOpenChat(dir, id);
 
 	const command: ChatCommand = {
 		v: CHAT_FORMAT_VERSION,
@@ -174,10 +179,12 @@ export function reopenChat(dir: string, id: string, opts: ReopenChatOptions = {}
 		hostPid: host?.pid ?? 0,
 		piPid: undefined,
 		endedAt: undefined,
+		pending: undefined,
 		resumeFile,
 		resumedFrom: resumeFile ? "reopened dashboard chat" : "local dashboard transcript",
 	};
 	writeMeta(dir, next);
+	addOpenChat(dir, id);
 	writeCommand(dir, id, {
 		v: CHAT_FORMAT_VERSION,
 		cmd: "open",
@@ -214,7 +221,18 @@ export function setChatModel(dir: string, id: string, provider: string, model: s
 	writeCommand(dir, id, { v: CHAT_FORMAT_VERSION, cmd: "model", chatId: id, provider, model, by });
 }
 
+/**
+ * Ask the host to set this chat's Qwen4 thinking level. The host forwards it to
+ * the pi-qwen4-thinking extension command in this chat's own child process.
+ */
+export function setChatThinking(dir: string, id: string, level: Qwen4ThinkingSetting, by: string): void {
+	writeCommand(dir, id, { v: CHAT_FORMAT_VERSION, cmd: "thinking", chatId: id, level, by });
+}
+
 export function closeChat(dir: string, id: string, by: string): void {
+	// Drop it from the open-chat cache before asking the host, so even a kill
+	// between these two writes cannot resurrect a deliberately closed chat.
+	removeOpenChat(dir, id);
 	writeCommand(dir, id, { v: CHAT_FORMAT_VERSION, cmd: "close", chatId: id, by });
 }
 
@@ -342,6 +360,56 @@ export type EnsureHostState = "running" | "started" | "failed";
  * because the daemon takes its own lock and the loser exits immediately. The
  * winner is discovered again on the next refresh.
  */
+export interface RestartHostOptions extends EnsureHostOptions {
+	/** How long to wait for a graceful stop before escalating to SIGKILL. */
+	stopWaitMs?: number;
+	/** How long to wait after SIGKILL before giving up. */
+	killWaitMs?: number;
+	/** Injectable signals/aliveness checks for tests. */
+	signalImpl?: (pid: number, signal: NodeJS.Signals) => void;
+	alive?: (pid: number) => boolean;
+}
+
+export type RestartHostState = "restarted" | "started" | "running" | "failed";
+
+/**
+ * Stop the live host (if any) and start a fresh one. This is opt-in (for
+ * example `--restart-host`) because a SIGTERM closes every open pi child; the
+ * new host then restarts them from `open-chats.json`, resuming each session
+ * file, so history is kept but an in-flight turn is interrupted.
+ */
+export async function restartHost(dir: string, opts: RestartHostOptions = {}): Promise<RestartHostState> {
+	const alive = opts.alive ?? processAlive;
+	const signal = opts.signalImpl ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+	const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+	let stopped = false;
+	const current = hostIsLive(dir);
+	if (current && alive(current.pid)) {
+		try {
+			signal(current.pid, "SIGTERM");
+		} catch (err: any) {
+			if (err?.code !== "ESRCH") return "failed";
+		}
+		const stopDeadline = Date.now() + (opts.stopWaitMs ?? 4000);
+		while (alive(current.pid) && Date.now() < stopDeadline) await sleep(50);
+		if (alive(current.pid)) {
+			try {
+				signal(current.pid, "SIGKILL");
+			} catch {
+				/* already gone */
+			}
+			const killDeadline = Date.now() + (opts.killWaitMs ?? 1000);
+			while (alive(current.pid) && Date.now() < killDeadline) await sleep(50);
+		}
+		if (alive(current.pid)) return "failed";
+		stopped = true;
+	}
+	const state = await ensureHost(dir, { ...opts, start: opts.start ?? true });
+	if (state === "failed") return "failed";
+	if (stopped) return "restarted";
+	return state;
+}
+
 export async function ensureHost(dir: string, opts: EnsureHostOptions = {}): Promise<EnsureHostState> {
 	if (hostIsLive(dir)) return "running";
 	if (opts.start === false) return "failed";

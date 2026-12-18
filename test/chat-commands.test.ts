@@ -107,6 +107,20 @@ describe("routeSlashCommand", () => {
 		assert.equal(routeSlashCommand("/model")?.kind, "note");
 	});
 
+	it("routes the Qwen4 thinking command to the extension, not the model", () => {
+		const level = routeSlashCommand("/qwen4-think xhigh");
+		assert.deepEqual(level, {
+			kind: "harness",
+			name: "qwen4-think",
+			raw: "/qwen4-think xhigh",
+			note: "setting qwen4 thinking to xhigh…",
+		});
+		const status = routeSlashCommand("/qwen4-think");
+		assert.equal(status?.kind === "harness" ? status.raw : undefined, "/qwen4-think status");
+		const bad = routeSlashCommand("/qwen4-think bogus");
+		assert.equal(bad?.kind, "note");
+	});
+
 	it("leaves unknown slash text to pi", () => {
 		assert.equal(routeSlashCommand("/my-template hello"), undefined);
 		assert.equal(routeSlashCommand("/skill:kb-use"), undefined);

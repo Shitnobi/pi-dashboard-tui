@@ -43,6 +43,11 @@ describe("parseArgs", () => {
 		assert.equal(options.readOnly, true);
 	});
 
+	it("parses --restart-host", () => {
+		assert.equal(parseArgs([], ENV).options.restartHost, false);
+		assert.equal(parseArgs(["--restart-host"], ENV).options.restartHost, true);
+	});
+
 	it("sets the filter directly", () => {
 		assert.equal(parseArgs(["--filter", "scraper"], ENV).options.filter, "scraper");
 	});

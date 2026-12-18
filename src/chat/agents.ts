@@ -132,6 +132,9 @@ export function externalAgentSnapshots(
 			turn: meta.prompts,
 			tools,
 			toolErrors,
+			contextPct: meta.contextUsage?.percent ?? undefined,
+			tokens: meta.contextUsage?.tokens ?? undefined,
+			contextWindow: meta.contextUsage?.contextWindow,
 			tokensPerSecond,
 			startedAt: meta.createdAt,
 			// Discovery just proved the process is alive (or the host says it is), so

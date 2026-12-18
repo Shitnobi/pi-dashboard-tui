@@ -58,6 +58,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<RunR
 	const chat = {
 		enabled: opts.chat,
 		host: opts.chatHost,
+		restartHost: opts.restartHost,
 		cwd: opts.chatCwd,
 		model: opts.chatModel,
 		role: opts.chatRole,

@@ -16,6 +16,7 @@
  * working exactly as they do in pi.
  */
 import { fileURLToPath } from "node:url";
+import { isQwen4ThinkingSetting, QWEN4_THINK_COMMAND } from "./thinking.ts";
 
 /** The extension pi loads in every chat child to expose TUI-only commands. */
 export const HARNESS_COMMANDS_URL = new URL("./harness-commands.ts", import.meta.url);
@@ -129,6 +130,25 @@ export function routeSlashCommand(text: string): SlashRoute | undefined {
 		case "quit":
 			if (args) return usage("/quit");
 			return { kind: "close", note: "closing this chat (/quit)" };
+
+		case QWEN4_THINK_COMMAND: {
+			const action = args.toLowerCase();
+			if (!action || action === "status") {
+				return { kind: "harness", name, raw: "/qwen4-think status", note: "qwen4 thinking status…" };
+			}
+			if (["list", "enable", "disable", "help"].includes(action)) {
+				return { kind: "harness", name, raw: `/qwen4-think ${action}`, note: `qwen4 thinking ${action}…` };
+			}
+			if (isQwen4ThinkingSetting(action)) {
+				return {
+					kind: "harness",
+					name,
+					raw: `/qwen4-think ${action}`,
+					note: `setting qwen4 thinking to ${action}…`,
+				};
+			}
+			return usage("/qwen4-think default|off|low|high|xhigh|status");
+		}
 
 		case "model": {
 			if (!args) {

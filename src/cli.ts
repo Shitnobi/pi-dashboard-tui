@@ -25,6 +25,8 @@ export interface CliOptions {
 	/** Chat tabs: on unless the config or a flag says otherwise. */
 	chat: boolean;
 	chatHost: ChatHost;
+	/** Stop a live pi-dashboardd and start a fresh one when the TUI starts. */
+	restartHost: boolean;
 	chatCwd?: string;
 	chatModel?: string;
 	chatRole?: string;
@@ -74,6 +76,8 @@ OPTIONS
                           settings | help)
       --no-chat           disable chat tabs entirely (tiles only)
       --chat-host <mode>  auto | manual — start the chat host for you (default auto)
+      --restart-host      restart a running pi-dashboardd on start (suspends open
+                          chats briefly while the new host resumes them)
       --chat-cwd <path>   working directory for chats started here
       --chat-model <p/m>  provider/model for new chats
       --role <text>       label this instance ("screen", "tmux", …)
@@ -152,6 +156,7 @@ function resolveOptions(flags: Partial<CliOptions>, config: ConfigValues, env: N
 			envChatHost && CHAT_HOSTS.includes(envChatHost as ChatHost)
 				? (envChatHost as ChatHost)
 				: (config.chatHost ?? "auto"),
+		restartHost: false,
 		chatCwd: env.PI_DASHBOARD_CHAT_CWD?.trim() || config.chatCwd,
 		chatModel: env.PI_DASHBOARD_CHAT_MODEL?.trim() || config.chatModel,
 		chatRole: env.PI_DASHBOARD_CHAT_ROLE?.trim() || config.chatRole,
@@ -232,6 +237,9 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
 				break;
 			case "--chat":
 				flags.chat = true;
+				break;
+			case "--restart-host":
+				flags.restartHost = true;
 				break;
 			case "--chat-host": {
 				const value = takeValue(argv, i, inline, flag, errors);

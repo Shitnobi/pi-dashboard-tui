@@ -34,7 +34,7 @@ import {
 	writeMeta,
 	type ChatMeta,
 } from "../src/chat/protocol.ts";
-import { ChatReader, deriveChatName, foldTools, foldTurns, lastAssistantText, staleChatDirs, TAIL_LINES } from "../src/chat/read.ts";
+import { ChatReader, deriveChatName, foldTools, foldTurns, lastAssistantText, staleChatDirs, MAX_TAIL_RECORDS, TAIL_LINES } from "../src/chat/read.ts";
 import { splitModel } from "../src/chat/board.ts";
 import { tempDir } from "./helpers.ts";
 import { chatMeta, record, seedChat } from "./chatfixtures.ts";
@@ -87,6 +87,47 @@ describe("parseMeta", () => {
 		assert.equal(parsed.status, "busy");
 		assert.equal(parsed.lastError, "rate limited");
 		assert.equal(parsed.live?.text, "half a sen");
+	});
+
+	it("keeps pi's pending steering and follow-up queues", () => {
+		const id = newChatId();
+		const parsed = parseMeta(
+			{
+				id,
+				status: "busy",
+				pending: {
+					steering: ["check the launcher", "  and the path  "],
+					followUp: ["then summarise"],
+					updatedAt: "2026-12-03T00:00:00.000Z",
+				},
+			},
+			id,
+		)!;
+		assert.deepEqual(parsed.pending?.steering, ["check the launcher", "and the path"]);
+		assert.deepEqual(parsed.pending?.followUp, ["then summarise"]);
+		assert.equal(parsed.pending?.updatedAt, "2026-12-03T00:00:00.000Z");
+		assert.equal(parseMeta({ id, pending: { steering: [], followUp: [] } }, id)!.pending, undefined);
+	});
+
+	it("keeps pi's context usage, including the unknown state after compaction", () => {
+		const id = newChatId();
+		const parsed = parseMeta(
+			{ id, contextUsage: { tokens: 54_000, contextWindow: 128_000, percent: 42.1875 } },
+			id,
+		)!;
+		assert.deepEqual(parsed.contextUsage, { tokens: 54_000, contextWindow: 128_000, percent: 42.1875 });
+
+		const unknown = parseMeta(
+			{ id, contextUsage: { tokens: null, contextWindow: 128_000, percent: null } },
+			id,
+		)!;
+		assert.deepEqual(unknown.contextUsage, { tokens: null, contextWindow: 128_000, percent: null });
+
+		assert.equal(
+			parseMeta({ id, contextUsage: { tokens: 1, contextWindow: 0, percent: 1 } }, id)!.contextUsage,
+			undefined,
+			"a window-less reading is dropped rather than rendered",
+		);
 	});
 
 	it("rejects junk instead of inventing a chat", () => {
@@ -304,6 +345,30 @@ describe("ChatReader", () => {
 		assert.equal(whole.records[0]!.seq, 1);
 		assert.equal(whole.hasEarlier, false);
 		assert.equal(reader.loadEarlier(dir, meta.id), undefined, "nothing older to load");
+	});
+
+	it("bounds the in-memory tail while a chat streams, and pages dropped records back", () => {
+		const dir = tempDir();
+		const initial = Array.from({ length: 800 }, (_, i) => record(i + 1, { text: `message ${i + 1}` }));
+		const meta = seedChat(dir, {}, initial);
+		const reader = new ChatReader();
+		const seeded = reader.refresh(dir, meta.id);
+		assert.deepEqual(seeded.records.map((r) => r.seq), Array.from({ length: 100 }, (_, i) => 701 + i));
+
+		// Append far more records than the in-memory window allows.
+		for (let seq = 801; seq <= 1400; seq++) {
+			appendRecord(dir, meta.id, record(seq, { text: `message ${seq}` }));
+		}
+		const tail = reader.refresh(dir, meta.id);
+		assert.equal(tail.records.length, MAX_TAIL_RECORDS, "memory stays bounded");
+		assert.equal(tail.records[0]!.seq, 801);
+		assert.equal(tail.records[tail.records.length - 1]!.seq, 1400);
+		assert.equal(tail.hasEarlier, true);
+
+		const older = reader.loadEarlier(dir, meta.id)!;
+		assert.equal(older.records[0]!.seq, 701, "dropped records are read back from disk");
+		assert.equal(older.records[older.records.length - 1]!.seq, 1400);
+		assert.equal(new Set(older.records.map((r) => r.seq)).size, older.records.length, "no duplicates");
 	});
 
 	it("builds a view and notices an orphaned chat", () => {

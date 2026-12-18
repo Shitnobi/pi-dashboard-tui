@@ -14,7 +14,7 @@ const KEYS: Array<[string, string]> = [
 	["? / F1", "this help page"],
 	["1 – 5", "jump to Agents, Activity, Swarms, Settings, Help"],
 	["c", "the chat page: real pi conversations, one tab each"],
-	["on Chat", "←→ or [ ] tabs · ↵ type/send · esc cancel · n new · a abort · x close · f follow"],
+	["on Chat", "←→ or [ ] tabs · ↵ type/send · esc cancel · n new · p plugins · a abort · x close · f follow"],
 	["tab / shift-tab", "cycle pages"],
 	["↑ ↓ ← →", "move between tiles; on list pages, scroll"],
 	["enter", "open the selected agent"],

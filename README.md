@@ -6,7 +6,7 @@ that says whether it is **busy or idle**. Sub-agents appear as a compact tile *b
 that spawned them; declared swarms get their own tile under that.
 
 ```
- ◆ pi dashboard v0.5.4                              1 manager · 2 sessions · 1 busy · 1 idle · updated 0s ago 18:16:01
+ ◆ pi dashboard v0.5.5                              1 manager · 2 sessions · 1 busy · 1 idle · updated 0s ago 18:16:01
    c chat │ 1 Agents │ 2 Activity │ 3 Swarms │ 4 Settings │ 5 Help                                 sort spawn ☾ sleep ok
 ─ agents ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ╭────────────────────────────────────────────────────────╮
@@ -91,6 +91,8 @@ Usage: pi-dashboard-tui [options]
       --page <id>    open a page first: chat | agents | events | swarms | settings | help
       --no-chat      disable chat tabs entirely (tiles only)
       --chat-host <mode> auto | manual — start the chat host for you (default auto)
+      --restart-host  restart a running pi-dashboardd on start (open chats briefly
+                      suspend and resume from their session files)
       --chat-cwd <path>  working directory for chats started here
       --chat-model <p/m> provider/model for new chats
       --role <text>  label this instance ("screen", "tmux", …)
@@ -130,6 +132,8 @@ cron job or a CI check.
 | on Chat: `n` | new chat — choose a model, then the first message names the tab |
 | on Chat: `R` | resume an earlier pi session from pi's own session directory |
 | on Chat: `m` | switch the selected chat's live session to another model |
+| on Chat: `T` | set the selected Qwen4 chat's thinking level for this chat session (`default`, `off`, `low`, `high`, `xhigh`) |
+| on Chat: `p` | inspect the plugins/extensions loaded in each open chat session |
 | on Chat: `l` | set a short label for the selected tab (works for dashboard and `▣` terminal tabs) |
 | on Chat: `t` | take over a `▣` terminal session: confirm, stop its pi, resume the session here |
 | on Chat: `a` | abort the running turn without ending the conversation |
@@ -294,29 +298,41 @@ Practical notes:
   resumes them with their memory. A closed chat from an older build that has no pi session is
   offered too: choosing it reopens the same tab from `stream.jsonl`, transcript intact.
 * **Slash commands go to the harness.** Typing `/reload`, `/compact`, `/new`, `/session`, `/name`,
-  `/export`, `/clone`, `/model provider/model` or `/quit` in the input line performs the real
-  pi action: the host sends the RPC operation, or (for `/reload`) the text is dispatched to a tiny
-  extension command the host loads in every child with `--extension`. None of them becomes model
-  input. `/settings`, `/login`, `/tree`, `/share` and the other terminal panels answer with a note,
-  and unknown `/…` text is still forwarded for prompt templates and `/skill:` commands.
+  `/export`, `/clone`, `/model provider/model`, `/qwen4-think <level>` or `/quit` in the input line
+  performs the real pi action: the host sends the RPC operation, or (for `/reload` and
+  `/qwen4-think`) the text is dispatched to an extension command in the chat's own pi child. None
+  of them becomes model input. `/settings`, `/login`, `/tree`, `/share` and the other terminal
+  panels answer with a note, and unknown `/…` text is still forwarded for prompt templates and
+  `/skill:` commands.
 * **Tokens/sec.** If the `pi-tokens-per-second` extension is loaded in the chat host, its live footer
   status is mirrored into the chat status line (`⚡ ~275 tok/s` while streaming, then the measured
   `⚡ 273 tok/s · 38 tok in 0.1s`). The host reads pi's RPC `setStatus` requests, strips colour, and
   stores the text in the chat's `meta.json`, so every attached dashboard sees the same number. No
   change to the plugin is needed. A dashboard talking to an older host, which does not forward
   `setStatus`, estimates the same live number from the growth of the streamed text instead.
+* **Context usage.** The chat status line shows the current context occupancy as
+  `ctx 42%/128k`, refreshed when the chat opens, after each turn, and after
+  compaction. The host reads it from pi's `get_session_stats` and stores it in
+  `meta.json`; after compaction pi reports the occupancy as unknown until the
+  next assistant response, shown as `ctx ?/128k` rather than a stale number.
+  Hosted chats also publish these values to the Agents page.
 * **Per-prompt timing and speed.** A prompt sent to an idle chat starts a run. When `agent_end`
   arrives, the transcript gets a trailing line such as
   `⏱ inference 12.4s · tok/s slowest 210 · highest 288 · avg 247`, timed from prompt submission to
   the final response and sampled from the token-speed plugin's live/final readings. Follow-ups sent
   while pi is still working count toward the same run. A message typed mid-run is sent as a **steer**
   (Enter, joining the turn in flight, as in pi's TUI); Alt+Enter queues it as a **follow-up** instead.
+  Queued prompts wait above the input box (`⏳ steer › …` / `⏳ after › …`) and are written into the
+  transcript only when pi actually delivers them to the model, so the history keeps the real order.
 * **A live host is never killed by the dashboard.** The daemon records its build version in
   `host.json`. If a running daemon predates the dashboard, the dashboard reuses it and says so; it
   does **not** send `SIGTERM`, because that would close every open conversation. The daemon is
   deliberately detached, so quitting or restarting the TUI does not touch it either. New host code
   takes effect only when the daemon exits on its own (for example after its last chat is closed),
-  and the next dashboard start spawns the matching build. While an old daemon is live, stale
+  and the next dashboard start spawns the matching build. Pass `--restart-host` to opt in to
+  stopping and relaunching a live daemon on startup; it closes the current pi children and the new
+  host immediately reopens them from `open-chats.json` via their session files (history is kept,
+  an in-flight turn is interrupted). While an old daemon is live, stale
   `working` flags are corrected from the transcript: a final assistant message (or the `⏱` timing
   note written after it) means idle, while a user prompt, a tool call/result, live reasoning, or a
   mid-turn note (compaction, retry) keeps the tab orange. A completed tool call is **not** the end
@@ -333,14 +349,21 @@ Practical notes:
 * **Switching models.** `m` opens the model chooser for the **selected chat**, not just for a new one:
   the host asks pi to `set_model` and the tab/status line follow the model pi actually reports. A `▣`
   terminal session must be taken over first, because its pi is driven from another window.
+* **Per-chat Qwen4 thinking.** With the `pi-qwen4-thinking` package installed, `T` opens a level
+  picker for the selected Qwen4 chat: `default`, `off`, `low`, `high`, `xhigh`.
+  The host sends `/qwen4-think <level>` to that chat's pi child, and the extension stores it under
+  the dashboard chat id, so two Qwen4 chats can use different levels. The status line shows the
+  extension's `qwen4-think: <level>` status. `default` clears the override and lets Ollama use the
+  model's own setting.
 * **The transcript opens at its end.** A chat loads its newest 100 lines first; scrolling up to the
   top pages in 100 older lines at a time, so a long conversation never delays the first frame. A new
   line arriving always re-enables follow and keeps the viewport on the newest line.
 * **The input box grows with the prompt.** The draft hard-wraps at the box's content width and gains
   one footer row for every line it needs, so the whole prompt stays visible instead of scrolling out
   of a single line. `←`/`→`, home/end, and `↑`/`↓` or pgup/pgdn move a caret through the draft (and
-  the label editor), so an earlier word can be fixed without deleting everything after it. The
-  transcript keeps following the newest line while the box grows, so the end
+  the label editor), so an earlier word can be fixed without deleting everything after it. Prompts
+  queued while pi is working stay above the draft until pi starts them. The transcript keeps
+  following the newest line while the box grows, so the end
   of the conversation stays anchored above the input.
 * While the selected chat's agent is running, the status line shows a fixed-width `....` progress
   bar. It fills one of five reserved spaces at a time, so the status text after it never shifts.
@@ -505,9 +528,9 @@ adding pages, badges and keep-awake strategies.
 ## Development
 
 ```bash
-npm test           # 441 tests: text, keys, protocol, store, layout, goals, app, settings, config,
+npm test           # text, keys, protocol, store, layout, goals, app, settings, config,
                    # doctor, keep-awake, cli, launcher, chat (transcript, inbox, host, board,
-                   # page, model catalogue, labels, takeover, sessions in other terminals)
+                   # page, model catalogue, labels, takeover, sessions, Qwen4 thinking)
 npm run typecheck  # tsc --noEmit
 npm run snapshot   # render one wide frame from the default state dir
 ```

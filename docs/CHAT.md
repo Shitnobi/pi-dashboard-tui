@@ -68,6 +68,7 @@ Everything lives under the dashboard's state directory, next to `agents/` and
 <dir>/clients/<instanceId>.json       dashboard presence (which instances are attached)
 <dir>/host.json                       daemon presence + lock
 <dir>/chat-labels.json                user labels by chat id (shared by all dashboards)
+<dir>/open-chats.json                 chats currently open; restored when a fresh host starts
 <dir>/chat-hidden-<host>.json         tabs closed on this dashboard host
 ```
 
@@ -91,6 +92,7 @@ millisecond therefore keep writer intent — an `open` still sorts before the
   "provider": "tokenfactory",
   "model": "glm-5.3",
   "thinking": "off",
+  "contextUsage": { "tokens": 54000, "contextWindow": 128000, "percent": 42.2 },
   "status": "idle",              // starting | idle | busy | error | aborted | closed
   "statusSince": "2025-10-24T19:44:02.113Z",
   "createdAt": "2025-10-24T19:43:55.001Z",
@@ -102,7 +104,11 @@ millisecond therefore keep writer intent — an `open` still sorts before the
   "prompts": 3,
   "live": { "text": "Looking at the tokenizer first…", "at": "…" },
   "liveThinking": { "text": "The parser is the suspect; check its tokenizer…", "at": "…" },
+  "pending": { "steering": ["check the launcher"], "followUp": [], "updatedAt": "…" },
   "extensionStatuses": { "tokens-per-second": "⚡ 273 tok/s · 38 tok in 0.1s" },
+  "extensions": [
+    { "name": "pi-knowledge", "scope": "user", "origin": "package", "commands": ["kb", "kb-render"] }
+  ],
   "seq": 42,
   "resumeFile": "/home/me/.pi/agent/sessions/...jsonl",  // takeover only
   "resumedFrom": "terminal pid 4811 on pts/4"           // display/audit
@@ -113,11 +119,18 @@ millisecond therefore keep writer intent — an `open` still sorts before the
 carries the assistant text that is still streaming and `liveThinking` does the
 same for reasoning: both are *ephemeral* — the record in `stream.jsonl` replaces
 them — and they exist so a tab shows words (including the thinking trace)
-arriving instead of a spinner. `extensionStatuses` mirrors the plain text that
-pi extensions publish with `ctx.ui.setStatus(key, text)`. The
+arriving instead of a spinner. `contextUsage` is pi's current context-window
+occupancy from `get_session_stats`; the host refreshes it after `get_state`,
+each turn, and compaction. After compaction pi reports `tokens` and `percent` as
+`null` until the next assistant response, so the chat shows `ctx ?/<window>`
+rather than a stale number. `extensionStatuses` mirrors the plain text that pi
+extensions publish with `ctx.ui.setStatus(key, text)`. The
 `pi-tokens-per-second` plugin uses the key `tokens-per-second`, so its live
 `⚡ ~275 tok/s` and final `⚡ 273 tok/s · 38 tok in 0.1s` appear on every
-dashboard; an empty status removes the entry. `seq` increases with every record
+dashboard; an empty status removes the entry. `extensions` is the list of
+plugins/extensions the chat's pi child reported through RPC `get_commands`
+(including ones with no commands, when pi reports extension paths), used by
+the `p` plugin inspector. `seq` increases with every record
 written; the reader uses it to detect a skipped tail.
 
 ### `stream.jsonl`
@@ -180,6 +193,12 @@ file is an error, never a silent fallback to an empty conversation.
   JSONL framing is LF, and stray `\r` must not split a payload). The extension is
   shipped in `src/chat/harness-commands.ts` and registers the TUI-only slash
   commands RPC cannot handle on its own (notably `/reload`).
+- **Context usage**: after `get_state` (on open and after model/session changes),
+  `agent_end`, and `compaction_end`, the host sends a background
+  `get_session_stats` request. Its `contextUsage` is stored in `meta.json`; the
+  chat status line renders `ctx 42%/128k` (or `ctx ?/128k` when pi reports the
+  post-compaction unknown state). Background responses are silent; an explicit
+  `/session` still prints the full stats note.
 - **Events → records**: `message_update.text_delta` accumulates into
   `meta.live`, `thinking_delta` into `meta.liveThinking`; `text_end` appends
   one `assistant` record (with `thinking`) and clears both live fields. A
@@ -198,15 +217,18 @@ file is an error, never a silent fallback to an empty conversation.
 - **Extension UI → meta**: `extension_ui_request` with `method: "setStatus"`
   updates `meta.extensionStatuses[statusKey]`, stripped of ANSI and capped to one
   short line; an empty `statusText` removes the key. This is how the live
-  tokens-per-second number reaches readers every ~120 ms. `method: "notify"`
-  becomes a transcript `note` (info/warn/error from `notifyType`), which is how
-  an extension command reports that it finished. Widgets and title requests are
-  not used by the chat page.
+  tokens-per-second number reaches readers every ~120 ms, and how the chat page
+  shows the selected Qwen4 chat's `qwen4-think: <level>` status. `method:
+  "notify"` becomes a transcript `note` (info/warn/error from `notifyType`),
+  which is how an extension command reports that it finished. Widgets and title
+  requests are not used by the chat page.
 - **Slash commands**: a line starting with `/` is checked before it can become a
   prompt. `/reload` is sent as the raw text, which RPC executes as a registered
-  *extension* command (before any model call); `/compact`, `/new`, `/session`,
-  `/name`, `/export`, `/clone`, `/model provider/model` map to their RPC
-  operations, and `/quit` closes the tab. Commands that only exist as a panel in
+  *extension* command (before any model call); `/qwen4-think <level>` is sent to
+  the pi-qwen4-thinking extension in that same child, so the level is scoped to
+  this chat. `/compact`, `/new`, `/session`, `/name`, `/export`, `/clone`,
+  `/model provider/model` map to their RPC operations, and `/quit` closes the
+  tab. Commands that only exist as a panel in
   pi's terminal UI (`/settings`, `/login`, `/tree`, `/share`, …) produce a note.
   Unknown `/…` text is still forwarded unchanged, because it may be a prompt
   template, `/skill:` command, or a user extension command. On startup the host
@@ -221,9 +243,17 @@ file is an error, never a silent fallback to an empty conversation.
   field during streaming makes pi reject the prompt. The `busy` status is part
   of the test because pi starts working as soon as the prompt lands, before
   the first `message_start`, and a prompt typed in that window must still be
-  categorised.
+  categorised. A queued prompt is **not** written to `stream.jsonl` when the
+  command lands. The host mirrors pi's `queue_update` into `meta.pending` (the
+  steering and follow-up arrays), every dashboard renders those above its
+  input box, and the `user` record is appended only when pi emits the
+  `message_start` that actually delivers that text to the model. The ordering
+  in the transcript is therefore the ordering the model saw.
 - **Death**: child exit → `closed` + note; `SIGTERM` → close all children and
-  mark their chats `closed`. A chat whose `hostPid` is dead but whose status is
+  mark their chats `closed`. Deliberately closing a chat removes it from
+  `open-chats.json`; a host stop does not, so the next daemon startup reopens
+  every chat that was open (also after an ungraceful kill, since the cache is
+  written on open and pruned on close). A chat whose `hostPid` is dead but whose status is
   not `closed` is shown as **orphaned**, not as idle. The one repair the daemon
   performs is on a chat stuck in `starting` with no live process: that is a spawn
   that never happened, so it becomes `closed`. A chat that failed to spawn stays
@@ -281,7 +311,10 @@ message starts a chat" state:
   the pi children and every open conversation, so `ensureHost()` simply reuses
   it. New host code applies when that daemon exits on its own (for example
   after its last chat closes); the next dashboard start spawns the matching
-  build. Quitting or restarting the TUI only detaches. Two dashboards of
+  build. Quitting or restarting the TUI only detaches. `--restart-host` is the explicit opt-in to
+  stop a live daemon and start a fresh one on startup: the old host closes its pi children and the
+  new host reopens them from `open-chats.json` via their session files (history kept, active turn
+  interrupted). Two dashboards of
   *different* versions sharing one
   state directory will keep replacing each other's daemon, so point them at the
   same checkout.
@@ -291,16 +324,31 @@ message starts a chat" state:
   (including between its wrapped rows), so editing an earlier word does not
   require deleting everything after it. The label editor uses the same caret.
 - The **input box grows** as the draft wraps: one footer row per line, up to a
-  height that still leaves three transcript rows. Entering the box re-enables
+  height that still leaves three transcript rows. Prompts queued while pi is
+  working are shown above the draft (`⏳ steer › …`, `⏳ after › …`) and move
+  into the transcript only when pi delivers them. Entering the box re-enables
   follow, and the page always reports the newest transcript line as its focus,
   so reducing the body for a taller box keeps the conversation anchored at its
   end rather than leaving the newest lines below the viewport.
 - **Slash commands** in the input line go to the harness, not the model. `/reload`
-  runs pi's real reload through the bundled extension; `/compact`, `/new`,
-  `/session`, `/name`, `/export`, `/clone`, `/model provider/model` and `/quit`
-  map to RPC operations (or a tab close for `/quit`); `/settings`, `/login`,
-  `/tree`, `/share` and the other terminal panels answer with a note. Unknown
-  `/…` text is forwarded, so prompt templates and `/skill:` commands still work.
+  runs pi's real reload through the bundled extension; `/qwen4-think <level>`
+  configures the selected chat's Qwen4 thinking level through the
+  pi-qwen4-thinking extension; `/compact`, `/new`, `/session`, `/name`,
+  `/export`, `/clone`, `/model provider/model` and `/quit` map to RPC operations
+  (or a tab close for `/quit`); `/settings`, `/login`, `/tree`, `/share` and the
+  other terminal panels answer with a note. Unknown `/…` text is forwarded, so
+  prompt templates and `/skill:` commands still work.
+- `p` opens the **plugin inspector**: every open chat tab is listed with its
+  plugin count, and the highlighted chat shows its loaded extensions/commands
+  plus any live extension statuses. `↑`/`↓` (or `j`/`k`) switch chats,
+  `enter` selects one, and `p`/`esc` closes the panel.
+- `T` opens the **Qwen4 thinking picker** for the selected chat. The choices are
+  `default`, `off`, `low`, `high`, `xhigh`; `↑`/`↓` (or `j`/`k`)
+  choose, `enter` applies, and `esc` cancels. The dashboard writes a `thinking`
+  command to the chat inbox, and the host forwards it as `/qwen4-think <level>`
+  to that chat's extension command. It never becomes a user prompt, and the
+  extension stores the level under the dashboard chat id, so it is specific to
+  this chat session. Non-Qwen4 chats and terminal sessions are refused.
 - `R` resumes an **old pi session** from `piSessionsDir()`. The catalogue has no
   session-count or age cut, and the whole session file is folded into the tab
   (the old 4 000-record / 32 MB display cap is gone). The picker shows the

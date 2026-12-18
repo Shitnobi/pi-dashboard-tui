@@ -13,7 +13,7 @@ import {
 	type ChatMeta,
 	type ChatRecord,
 	listChatIds,
-	parseRecords,
+	parseRecordsWithOffsets,
 	processAlive,
 	readMeta,
 	streamPath,
@@ -56,6 +56,15 @@ export interface ChatView {
 
 /** How many transcript lines a chat opens with, and pages in at a time. */
 export const TAIL_LINES = 100;
+/**
+ * Keep the in-memory tail bounded while a chat streams. Without this every
+ * appended record stayed in memory forever and the page re-wrapped the whole
+ * conversation on every frame, which is what made typing and scrolling lag on
+ * long chats. Older records stay on disk and page back in on scroll.
+ */
+export const MAX_TAIL_RECORDS = 600;
+/** Hard ceiling for a manually paged-back window (scrollback is still bounded). */
+export const MAX_LOADED_RECORDS = 1000;
 
 const EMPTY_TAIL: ChatTail = { offset: 0, start: 0, records: [], gap: false, hasEarlier: false };
 
@@ -132,6 +141,8 @@ function tailSlice(file: string, end: number, maxLines: number): TailSlice | und
 
 export class ChatReader {
 	private readonly tails = new Map<string, ChatTail>();
+	/** Byte offset of each record in `records`, kept in lockstep with the tail. */
+	private readonly offsets = new Map<string, number[]>();
 	private readonly tailLines: number;
 
 	constructor(tailLines = TAIL_LINES) {
@@ -145,14 +156,23 @@ export class ChatReader {
 		try {
 			size = fs.statSync(file).size;
 		} catch {
+			this.offsets.set(id, []);
 			return EMPTY_TAIL;
 		}
 		const slice = tailSlice(file, size, this.tailLines);
-		if (!slice) return EMPTY_TAIL;
+		if (!slice) {
+			this.offsets.set(id, []);
+			return EMPTY_TAIL;
+		}
+		const parsed = parseRecordsWithOffsets(slice.text, slice.start);
+		this.offsets.set(
+			id,
+			parsed.map((entry) => entry.offset),
+		);
 		return {
 			start: slice.start,
 			offset: slice.offset,
-			records: parseRecords(slice.text),
+			records: parsed.map((entry) => entry.record),
 			gap: slice.start > 0,
 			hasEarlier: slice.start > 0,
 		};
@@ -172,6 +192,7 @@ export class ChatReader {
 		try {
 			size = fs.statSync(file).size;
 		} catch {
+			this.offsets.set(id, []);
 			this.tails.set(id, EMPTY_TAIL);
 			return EMPTY_TAIL;
 		}
@@ -179,6 +200,7 @@ export class ChatReader {
 		// Truncated or replaced (a chat re-created with the same id): start over.
 		if (size < prev.offset) {
 			this.tails.delete(id);
+			this.offsets.delete(id);
 			return this.refresh(dir, id);
 		}
 		if (size === prev.offset) return prev;
@@ -202,7 +224,8 @@ export class ChatReader {
 		const cut = chunk.lastIndexOf("\n");
 		if (cut < 0) return prev;
 		const complete = chunk.slice(0, cut + 1);
-		const records = parseRecords(complete);
+		const parsed = parseRecordsWithOffsets(complete, prev.offset);
+		const records = parsed.map((entry) => entry.record);
 
 		let gap = prev.gap;
 		let lastSeq = prev.records.length > 0 ? prev.records[prev.records.length - 1]!.seq : 0;
@@ -213,12 +236,28 @@ export class ChatReader {
 			}
 		}
 
+		let allRecords = prev.records.concat(records);
+		let allOffsets = (this.offsets.get(id) ?? []).concat(
+			parsed.map((entry) => entry.offset),
+		);
+		let start = prev.start;
+		let hasEarlier = prev.hasEarlier;
+		if (allRecords.length > MAX_TAIL_RECORDS) {
+			const drop = allRecords.length - MAX_TAIL_RECORDS;
+			allRecords = allRecords.slice(drop);
+			allOffsets = allOffsets.slice(drop);
+			// Move `start` to the first record still in memory so loadEarlier()
+			// reads the dropped ones from disk instead of re-adding duplicates.
+			start = allOffsets[0] ?? prev.offset;
+			hasEarlier = start > 0;
+		}
+		this.offsets.set(id, allOffsets);
 		const next: ChatTail = {
 			offset: prev.offset + Buffer.byteLength(complete, "utf8"),
-			start: prev.start,
-			records: prev.records.concat(records),
+			start,
+			records: allRecords,
 			gap,
-			hasEarlier: prev.hasEarlier,
+			hasEarlier,
 		};
 		this.tails.set(id, next);
 		return next;
@@ -231,13 +270,24 @@ export class ChatReader {
 	loadEarlier(dir: string, id: string, lines = this.tailLines): ChatTail | undefined {
 		const prev = this.tails.get(id);
 		if (!prev || prev.start <= 0) return undefined;
+		if (prev.records.length >= MAX_LOADED_RECORDS) {
+			// Keep scrollback bounded too: stop offering more depth than the window.
+			this.tails.set(id, { ...prev, hasEarlier: false });
+			return undefined;
+		}
 		const slice = tailSlice(streamPath(dir, id), prev.start, Math.max(1, Math.floor(lines)));
 		if (!slice || slice.start >= prev.start) {
 			// No boundary to move to (or a truncated file): stop offering history.
 			this.tails.set(id, { ...prev, hasEarlier: false });
 			return undefined;
 		}
-		const earlier = parseRecords(slice.text);
+		const parsed = parseRecordsWithOffsets(slice.text, slice.start);
+		const earlier = parsed.map((entry) => entry.record);
+		const prevOffsets = this.offsets.get(id) ?? [];
+		this.offsets.set(
+			id,
+			parsed.map((entry) => entry.offset).concat(prevOffsets),
+		);
 		const next: ChatTail = {
 			start: slice.start,
 			offset: prev.offset,
@@ -275,10 +325,12 @@ export class ChatReader {
 	/** Forget a closed chat's tail (the tab is gone). */
 	forget(id: string): void {
 		this.tails.delete(id);
+		this.offsets.delete(id);
 	}
 
 	clear(): void {
 		this.tails.clear();
+		this.offsets.clear();
 	}
 }
 

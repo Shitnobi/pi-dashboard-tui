@@ -8,7 +8,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { ChatHost, contentText, contentThinking, describeTool, previewText } from "../src/chat/host.ts";
 import { harnessCommandsPath } from "../src/chat/commands.ts";
-import { sendPrompt, abortChat, closeChat, renameChat, openChat, setChatModel } from "../src/chat/client.ts";
+import { sendPrompt, abortChat, closeChat, renameChat, openChat, setChatModel, setChatThinking } from "../src/chat/client.ts";
 import {
 	hostPath,
 	listChatIds,
@@ -16,9 +16,11 @@ import {
 	parseRecords,
 	readHostPresence,
 	readMeta,
+	readOpenChats,
 	streamPath,
 	takeCommands,
 	writeHostPresence,
+	writeOpenChats,
 } from "../src/chat/protocol.ts";
 import { tempDir } from "./helpers.ts";
 import { FakeChild, record, seedChat } from "./chatfixtures.ts";
@@ -83,6 +85,23 @@ describe("ChatHost: opening a chat", () => {
 		const transcript = records(dir, meta.id);
 		const first = transcript.find((r) => r.k === "user")!;
 		assert.equal(first.text, "explain the failing test");
+		host.stop("test");
+	});
+
+	it("does not duplicate the opening prompt when pi starts its user message", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir, prompt: "explain the failing test" });
+		host.poll();
+		const child = children[0]!;
+		child.event({
+			type: "message_start",
+			message: { role: "user", content: [{ type: "text", text: "explain the failing test" }] },
+		});
+		const users = records(dir, meta.id).filter((r) => r.k === "user");
+		assert.equal(users.length, 1);
+		assert.equal(users[0]!.text, "explain the failing test");
+		assert.equal(readMeta(dir, meta.id)!.prompts, 1);
 		host.stop("test");
 	});
 
@@ -444,7 +463,7 @@ describe("ChatHost: streaming", () => {
 		host.stop("test");
 	});
 
-	it("steers a second prompt into the running turn by default", () => {
+	it("queues a steering prompt above the transcript until pi delivers it", () => {
 		const dir = tempDir();
 		const { host, children } = makeHost(dir);
 		const meta = openChat(dir, { cwd: dir });
@@ -458,7 +477,81 @@ describe("ChatHost: streaming", () => {
 		assert.equal(prompts.length, 1);
 		assert.equal(prompts[0]!.streamingBehavior, "steer");
 		assert.equal(prompts[0]!.message, "and also check the launcher");
+
+		// Accepted by pi but not delivered to the model: pending, not history.
+		let after = readMeta(dir, meta.id)!;
+		assert.equal(after.prompts, 0);
+		assert.equal(records(dir, meta.id).filter((r) => r.k === "user").length, 0);
+		child.event({ type: "queue_update", steering: ["and also check the launcher"], followUp: [] });
+		after = readMeta(dir, meta.id)!;
+		assert.deepEqual(after.pending?.steering, ["and also check the launcher"]);
+
+		// Delivered: the user record appears now, with the original sender.
+		child.event({
+			type: "message_start",
+			message: { role: "user", content: [{ type: "text", text: "and also check the launcher" }] },
+		});
+		after = readMeta(dir, meta.id)!;
+		assert.equal(after.pending, undefined);
+		assert.equal(after.prompts, 1);
+		const user = records(dir, meta.id).filter((r) => r.k === "user").at(-1)!;
+		assert.equal(user.text, "and also check the launcher");
+		assert.equal(user.by, "screen");
+		host.stop("test");
+	});
+
+	it("does not duplicate an idle prompt when a second prompt is queued first", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir, prompt: "first" });
+		host.poll();
+		const child = children[0]!;
+		// Both commands are consumed while pi has not emitted its user message yet.
+		sendPrompt(dir, meta.id, "second", "screen");
+		host.poll();
+		child.event({ type: "queue_update", steering: ["second"], followUp: [] });
+		child.event({
+			type: "message_start",
+			message: { role: "user", content: [{ type: "text", text: "first" }] },
+		});
+		let users = records(dir, meta.id).filter((r) => r.k === "user");
+		assert.deepEqual(users.map((r) => r.text), ["first"], "the idle prompt is not recorded twice");
 		assert.equal(readMeta(dir, meta.id)!.prompts, 1);
+		child.event({
+			type: "message_start",
+			message: { role: "user", content: [{ type: "text", text: "second" }] },
+		});
+		users = records(dir, meta.id).filter((r) => r.k === "user");
+		assert.deepEqual(users.map((r) => r.text), ["first", "second"]);
+		assert.equal(readMeta(dir, meta.id)!.prompts, 2);
+		assert.equal(readMeta(dir, meta.id)!.pending, undefined);
+		host.stop("test");
+	});
+
+	it("removes only one pending entry when identical prompts are queued twice", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		host.poll();
+		const child = children[0]!;
+		child.event({ type: "agent_start" });
+		child.event({ type: "message_start", message: { role: "assistant" } });
+		sendPrompt(dir, meta.id, "again", "screen");
+		sendPrompt(dir, meta.id, "again", "screen");
+		host.poll();
+		child.event({ type: "queue_update", steering: ["again", "again"], followUp: [] });
+		child.event({
+			type: "message_start",
+			message: { role: "user", content: [{ type: "text", text: "again" }] },
+		});
+		assert.deepEqual(readMeta(dir, meta.id)!.pending?.steering, ["again"], "one duplicate is still queued");
+		assert.equal(records(dir, meta.id).filter((r) => r.k === "user").length, 1);
+		child.event({
+			type: "message_start",
+			message: { role: "user", content: [{ type: "text", text: "again" }] },
+		});
+		assert.equal(readMeta(dir, meta.id)!.pending, undefined);
+		assert.equal(records(dir, meta.id).filter((r) => r.k === "user").length, 2);
 		host.stop("test");
 	});
 
@@ -475,6 +568,15 @@ describe("ChatHost: streaming", () => {
 		const prompts = child.commands.filter((c) => c.type === "prompt");
 		assert.equal(prompts.length, 1);
 		assert.equal(prompts[0]!.streamingBehavior, "followUp");
+		child.event({ type: "queue_update", steering: [], followUp: ["after that, summarise"] });
+		assert.deepEqual(readMeta(dir, meta.id)!.pending?.followUp, ["after that, summarise"]);
+		child.event({
+			type: "message_start",
+			message: { role: "user", content: [{ type: "text", text: "after that, summarise" }] },
+		});
+		assert.equal(readMeta(dir, meta.id)!.pending, undefined);
+		assert.equal(readMeta(dir, meta.id)!.prompts, 1);
+		assert.equal(records(dir, meta.id).filter((r) => r.k === "user").at(-1)?.text, "after that, summarise");
 		host.stop("test");
 	});
 
@@ -673,6 +775,96 @@ describe("ChatHost: slash commands", () => {
 });
 
 describe("ChatHost: commands", () => {
+	it("records the loaded extensions/plugins and their commands from get_commands", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		host.poll();
+		const child = children[0]!;
+		child.event({
+			type: "response",
+			command: "get_commands",
+			success: true,
+			data: {
+				commands: [
+					{
+						name: "kb",
+						source: "extension",
+						sourceInfo: {
+							path: "/x/pi-knowledge/index.ts",
+							source: "../../AI/pi-knowledge",
+							scope: "user",
+							origin: "package",
+						},
+					},
+					{
+						name: "kb-render",
+						source: "extension",
+						sourceInfo: {
+							path: "/x/pi-knowledge/index.ts",
+							source: "../../AI/pi-knowledge",
+							scope: "user",
+							origin: "package",
+						},
+					},
+					{
+						name: "speed",
+						source: "extension",
+						sourceInfo: {
+							path: "/x/pi-speed/index.ts",
+							source: "../../AI/pi-speed",
+							scope: "user",
+							origin: "package",
+						},
+					},
+					{ name: "skill:demo", source: "skill", sourceInfo: { path: "/x/demo/SKILL.md" } },
+					{
+						name: "guards",
+						source: "extension",
+						sourceInfo: {
+							path: "/home/u/.pi/agent/extensions/access-guards.ts",
+							source: "auto",
+							scope: "user",
+							origin: "top-level",
+						},
+					},
+					{
+						name: "reload-runtime",
+						source: "extension",
+						sourceInfo: {
+							path: "/home/u/.pi/agent/extensions/dev-reload.ts",
+							source: "auto",
+							scope: "user",
+							origin: "top-level",
+						},
+					},
+				],
+				extensions: [
+					"/x/pi-knowledge/index.ts",
+					"/home/u/.pi/agent/extensions/dev-reload.ts",
+					"/x/no-commands/index.ts",
+					"/home/u/.pi/agent/extensions/access-guards.ts",
+				],
+			},
+		});
+		const after = readMeta(dir, meta.id)!;
+		assert.deepEqual(after.extensions?.map((ext) => ext.name), [
+			"access-guards",
+			"dev-reload",
+			"no-commands",
+			"pi-knowledge",
+			"pi-speed",
+		]);
+		assert.deepEqual(after.extensions?.find((ext) => ext.name === "access-guards")?.commands, ["guards"]);
+		assert.deepEqual(after.extensions?.find((ext) => ext.name === "dev-reload")?.commands, ["reload-runtime"]);
+		const kb = after.extensions?.find((ext) => ext.name === "pi-knowledge")!;
+		assert.deepEqual(kb.commands, ["kb", "kb-render"]);
+		assert.equal(kb.scope, "user");
+		assert.equal(kb.origin, "package");
+		assert.equal(after.extensions?.find((ext) => ext.name === "no-commands")?.commands, undefined, "extensions with no commands still appear");
+		host.stop("test");
+	});
+
 	it("aborts through pi rather than killing the child", () => {
 		const dir = tempDir();
 		const { host, children } = makeHost(dir);
@@ -820,6 +1012,91 @@ describe("ChatHost: lifecycle", () => {
 		assert.equal(readMeta(dir, busy.id)!.status, "busy", "a crashed host leaves its chat for the reader to flag");
 		assert.deepEqual(listChatIds(dir).sort(), [busy.id, done.id, ghost.id].sort(), "nothing is deleted");
 	});
+
+	it("caches a chat when opened and drops it when closed", () => {
+		const dir = tempDir();
+		const { host } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		assert.deepEqual(readOpenChats(dir), [meta.id], "the cache is written before the host polls");
+		host.poll();
+		assert.deepEqual(readOpenChats(dir), [meta.id]);
+		closeChat(dir, meta.id, "screen");
+		assert.deepEqual(readOpenChats(dir), [], "the client removes it immediately");
+		host.poll();
+		assert.deepEqual(readOpenChats(dir), []);
+		host.stop("test");
+	});
+
+	it("removes a chat closed with /quit from the cache", () => {
+		const dir = tempDir();
+		const { host } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		host.poll();
+		sendPrompt(dir, meta.id, "/quit", "screen");
+		host.poll();
+		assert.deepEqual(readOpenChats(dir), []);
+		host.stop("test");
+	});
+
+	it("reopens cached chats after a graceful shutdown", async () => {
+		const dir = tempDir();
+		const first = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		first.host.poll();
+		assert.equal(first.children.length, 1);
+		first.host.stop("signal");
+		assert.equal(readMeta(dir, meta.id)!.status, "closed", "shutdown closes the child");
+		assert.deepEqual(readOpenChats(dir), [meta.id], "shutdown keeps the open-chat cache");
+
+		const second = makeHost(dir, { maxRunMs: 40 });
+		const running = second.host.run();
+		assert.equal(second.children.length, 1, "the new host reopens the cached chat");
+		const restored = readMeta(dir, meta.id)!;
+		assert.equal(restored.status, "starting");
+		assert.equal(restored.hostPid, process.pid);
+		assert.equal(restored.endedAt, undefined);
+		await running;
+		assert.deepEqual(readOpenChats(dir), [meta.id], "another shutdown keeps it cached again");
+	});
+
+	it("reopens cached chats after an ungraceful kill", async () => {
+		const dir = tempDir();
+		const first = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		first.host.poll();
+		// Simulate a killed host: no stop(), no meta cleanup, cache still present.
+		assert.deepEqual(readOpenChats(dir), [meta.id]);
+		assert.notEqual(readMeta(dir, meta.id)!.status, "closed");
+
+		const second = makeHost(dir, { maxRunMs: 40 });
+		const running = second.host.run();
+		assert.equal(second.children.length, 1);
+		assert.equal(readMeta(dir, meta.id)!.status, "starting");
+		await running;
+		first.host.stop("test");
+	});
+
+	it("prunes missing chats from the open cache on startup", async () => {
+		const dir = tempDir();
+		const meta = seedChat(dir, { status: "idle" });
+		writeOpenChats(dir, [meta.id, "deadbeef00"]);
+		const { host, children } = makeHost(dir, { maxRunMs: 30 });
+		const running = host.run();
+		assert.equal(children.length, 1);
+		await running;
+		assert.deepEqual(readOpenChats(dir), [meta.id], "the missing id is dropped, the real chat stays cached");
+	});
+
+	it("seeds the open cache from existing chats when the cache file is absent", async () => {
+		const dir = tempDir();
+		const open = seedChat(dir, { status: "idle" });
+		seedChat(dir, { status: "closed", endedAt: new Date().toISOString() });
+		const { host, children } = makeHost(dir, { maxRunMs: 30 });
+		const running = host.run();
+		assert.equal(children.length, 1);
+		await running;
+		assert.deepEqual(readOpenChats(dir), [open.id]);
+	});
 });
 
 describe("host text helpers", () => {
@@ -848,6 +1125,75 @@ describe("host text helpers", () => {
 	});
 });
 
+describe("ChatHost: context usage", () => {
+	it("requests context on open and stores a background response without a note", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir, provider: "ollama", model: "qwen4:35b-a3b-nvfp4" });
+		host.poll();
+		const child = children[0]!;
+
+		child.event({
+			type: "response",
+			command: "get_state",
+			success: true,
+			data: {
+				model: { id: "qwen4:35b-a3b-nvfp4", provider: "ollama", contextWindow: 128_000 },
+				thinkingLevel: "medium",
+			},
+		});
+		const request = child.commands.find((c) => c.type === "get_session_stats");
+		assert.ok(request, "get_state triggers a background stats request");
+		assert.match(String(request.id), /^context-/);
+		assert.deepEqual(readMeta(dir, meta.id)!.contextUsage, {
+			tokens: null,
+			contextWindow: 128_000,
+			percent: null,
+		});
+
+		const notesBefore = records(dir, meta.id).filter((r) => r.k === "note").length;
+		child.event({
+			id: request.id,
+			type: "response",
+			command: "get_session_stats",
+			success: true,
+			data: { contextUsage: { tokens: 54_000, contextWindow: 128_000, percent: 42.1875 } },
+		});
+		assert.deepEqual(readMeta(dir, meta.id)!.contextUsage, {
+			tokens: 54_000,
+			contextWindow: 128_000,
+			percent: 42.1875,
+		});
+		assert.equal(
+			records(dir, meta.id).filter((r) => r.k === "note").length,
+			notesBefore,
+			"background context polls do not add transcript notes",
+		);
+		host.stop("test");
+	});
+
+	it("refreshes context after a turn and after compaction", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir });
+		host.poll();
+		const child = children[0]!;
+
+		child.event({ type: "agent_start" });
+		child.event({ type: "agent_end" });
+		assert.ok(child.commands.some((c) => c.type === "get_session_stats"));
+
+		const beforeCompaction = child.commands.filter((c) => c.type === "get_session_stats").length;
+		child.event({ type: "compaction_end", aborted: false });
+		assert.equal(
+			child.commands.filter((c) => c.type === "get_session_stats").length,
+			beforeCompaction + 1,
+			"compaction refreshes the context reading too",
+		);
+		host.stop("test");
+	});
+});
+
 describe("meta file", () => {
 	it("is written atomically, so a reader never sees half a chat", () => {
 		const dir = tempDir();
@@ -856,5 +1202,52 @@ describe("meta file", () => {
 		host.poll();
 		const raw = fs.readFileSync(metaPath(dir, meta.id), "utf8");
 		assert.doesNotThrow(() => JSON.parse(raw));
+	});
+});
+
+describe("ChatHost: Qwen4 thinking", () => {
+	it("sends the level to the chat's extension command, not to the model", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir, provider: "ollama", model: "qwen4:35b-a3b-nvfp4" });
+		host.poll();
+		const child = children[0]!;
+		child.event({
+			type: "response",
+			command: "get_commands",
+			success: true,
+			data: { commands: [{ name: "qwen4-think" }] },
+		});
+
+		setChatThinking(dir, meta.id, "xhigh", "screen");
+		host.poll();
+
+		const sent = child.commands.find((c) => c.type === "prompt" && c.message === "/qwen4-think xhigh");
+		assert.ok(sent, "the extension command reached the chat child");
+		assert.equal(
+			records(dir, meta.id).filter((r) => r.k === "user").length,
+			0,
+			"a thinking change is not a user prompt",
+		);
+		host.stop("test");
+	});
+
+	it("refuses when the extension is not loaded in that chat", () => {
+		const dir = tempDir();
+		const { host, children } = makeHost(dir);
+		const meta = openChat(dir, { cwd: dir, provider: "ollama", model: "qwen4:35b-a3b-nvfp4" });
+		host.poll();
+		const child = children[0]!;
+		child.event({ type: "response", command: "get_commands", success: true, data: { commands: [] } });
+
+		setChatThinking(dir, meta.id, "low", "screen");
+		host.poll();
+
+		assert.equal(child.commands.some((c) => c.type === "prompt"), false);
+		assert.ok(
+			records(dir, meta.id).some((r) => r.k === "note" && /not loaded/.test(r.text ?? "")),
+			"the user is told why nothing changed",
+		);
+		host.stop("test");
 	});
 });
